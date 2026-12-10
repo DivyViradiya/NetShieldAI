@@ -2,6 +2,10 @@ document.addEventListener('DOMContentLoaded', () => {
     
     // --- 0. SECURITY & ALERTS ---
     const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
+    const ChatCore = window.NetShieldChatCore;
+    if (ChatCore && typeof ChatCore.getPreloadedState === 'function') {
+        ChatCore.getPreloadedState();
+    }
 
     window.neoAlert = function(msg, title = 'System Notification', icon = 'notification_important') {
         return new Promise(resolve => {
@@ -66,12 +70,14 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const response = await fetch(url, { ...options, headers });
             
-            // Handle Session Desync (401 Unauthorized or 404 Not Found for session)
-            if ((response.status === 401 || response.status === 404) && currentSessionId) {
-                console.warn(`[!] Session desync detected (${response.status}). Resetting UI context.`);
-                neoAlert("Your session has expired or was cleared in the background. Resetting view.", "Session Desync", "sync_problem");
+            // Handle Auth Expiration (401 Unauthorized).
+            // Never wipe the chat view on 404 — auxiliary routes (raw output, entity lookup,
+            // topology graph, action status) legitimately return 404 for missing sub-resources.
+            if (response.status === 401 && currentSessionId) {
+                console.warn(`[!] Session auth expired (${response.status}). Resetting UI context.`);
+                neoAlert("Your login session has expired. Please sign in again.", "Session Expired", "sync_problem");
                 clearView();
-                return response; // Return anyway so caller can handle if needed
+                return response;
             }
             
             return response;
@@ -121,6 +127,7 @@ document.addEventListener('DOMContentLoaded', () => {
         settingVerbosity: document.getElementById('setting-verbosity'),
         settingSpeed: document.getElementById('setting-speed'),
         settingIncognito: document.getElementById('setting-incognito'),
+        settingRedaction: document.getElementById('setting-redaction'),
         
         // CC Actions
         btnClearContext: document.getElementById('cc-clear-context'),
@@ -128,6 +135,9 @@ document.addEventListener('DOMContentLoaded', () => {
         btnWipeAll: document.getElementById('cc-wipe-all'),
         btnClearMemory: document.getElementById('cc-clear-memory'),
         btnDownloadTranscript: document.getElementById('cc-download-transcript'),
+        btnExportPdf: document.getElementById('cc-export-pdf'),
+        btnShareSession: document.getElementById('cc-share-session'),
+        ticketModalRoot: document.getElementById('ticket-modal-root'),
 
         // Status & Workflow
         statusText: document.getElementById('status-text'),
@@ -191,12 +201,18 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- 3. State Variables ---
     let selectedFile = null;
     let isProcessing = false;
+    let activeAbortController = null;
+    let isStreamStoppedByUser = false;
+    let mentionsCache = { targets: [], scans: [], reports: [] };
+    let lazyHistoryHandle = null;
     let currentSessionId = null; 
     let attachedFiles = []; // Array of {file: File, id: string, type: 'image'|'doc'|'pcap', previewUrl: string}
     let sessionToRename = null;
     let isPinning = false;
     let allSessions = []; 
     let lastUserMessage = ""; 
+    let lastUserMsgId = null;
+    let lastUserRow = null;
     let inputHistory    = JSON.parse(sessionStorage.getItem('chatInputHistory') || '[]');
     let historyIndex    = -1;
     let tempDraft       = ""; 
@@ -286,6 +302,185 @@ document.addEventListener('DOMContentLoaded', () => {
         URL.revokeObjectURL(url);
     };
 
+    // Phase 8.1: Sentence-buffered polite live region for streaming responses
+    const srAnnouncer = (ChatCore && typeof ChatCore.createSentenceLiveAnnouncer === 'function')
+        ? ChatCore.createSentenceLiveAnnouncer(document.getElementById('chat-sr-announcer'))
+        : null;
+
+    // Phase 7.2: Redaction / Demo Mode state + sync
+    function applyRedactionToggle(enabled) {
+        const next = (ChatCore && typeof ChatCore.setRedactionEnabled === 'function')
+            ? ChatCore.setRedactionEnabled(!!enabled)
+            : !!enabled;
+        if (!ChatCore || typeof ChatCore.setRedactionEnabled !== 'function') {
+            document.body.classList.toggle('redaction-mode', next);
+        }
+        if (ui.settingRedaction) ui.settingRedaction.checked = next;
+        return next;
+    }
+
+    if (ChatCore && typeof ChatCore.isRedactionEnabled === 'function') {
+        applyRedactionToggle(ChatCore.isRedactionEnabled());
+    }
+    if (ui.settingRedaction) {
+        ui.settingRedaction.addEventListener('change', () => {
+            applyRedactionToggle(ui.settingRedaction.checked);
+        });
+    }
+
+    // Phase 7.3: Ticket Creation Modal (GitHub / Jira)
+    const ticketModal = (ChatCore && typeof ChatCore.createTicketModal === 'function' && ui.ticketModalRoot)
+        ? ChatCore.createTicketModal({
+            rootEl: ui.ticketModalRoot,
+            onSubmit: async (payload) => {
+                const resp = await fetchWithAuth('/chatbot/create_ticket', {
+                    method: 'POST',
+                    body: JSON.stringify(payload)
+                });
+                const res = await resp.json();
+                if (!resp.ok) throw new Error(res.error || 'Failed to create ticket.');
+                return res;
+            }
+        })
+        : null;
+
+    // Phase 7.3: Export PDF / Printable Report
+    async function exportSessionPdf() {
+        try {
+            const redactExport = !!(ChatCore && ChatCore.isRedactionEnabled && ChatCore.isRedactionEnabled()
+                && await neoConfirm('Redaction / Demo mode is active. Redact sensitive IPs, emails, and tokens inside this exported report?', 'Redact Export', 'blur_on'));
+            const rows = document.querySelectorAll('#chat-history .msg-row');
+            const messages = [];
+            rows.forEach(r => {
+                const role = r.classList.contains('user') ? 'user' : (r.classList.contains('system') ? 'system' : 'assistant');
+                const contentEl = r.querySelector('.markdown-content');
+                let text = r.dataset.rawMarkdown || (contentEl ? contentEl.innerText : '');
+                if (redactExport && ChatCore && typeof ChatCore.redactSensitiveText === 'function') {
+                    text = ChatCore.redactSensitiveText(text);
+                }
+                if (text.trim()) messages.push({ role, content: text });
+            });
+            const title = (ui.selectedFilename && ui.selectedFilename.textContent && ui.selectedFilename.textContent !== 'No file selected')
+                ? ui.selectedFilename.textContent
+                : 'NetShield AI Security Session';
+
+            const resp = await fetchWithAuth('/chatbot/export_pdf', {
+                method: 'POST',
+                body: JSON.stringify({ session_id: currentSessionId, title, messages })
+            });
+            if (!resp.ok) throw new Error('Report export failed');
+            const blob = await resp.blob();
+            const contentType = resp.headers.get('Content-Type') || '';
+            const ext = contentType.includes('pdf') ? 'pdf' : 'html';
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `NetShield_Report_${Date.now()}.${ext}`;
+            a.click();
+            URL.revokeObjectURL(url);
+        } catch (err) {
+            console.error('[Export PDF Error]', err);
+            neoAlert('Failed to generate report: ' + err.message, 'Export Error', 'error');
+        }
+    }
+
+    // Phase 7.3: Read-only expiring Share Link
+    async function shareCurrentSession() {
+        if (!currentSessionId) {
+            neoAlert('Start or select a saved chat session before creating a share link.', 'Share Unavailable', 'info');
+            return;
+        }
+        try {
+            const resp = await fetchWithAuth('/chatbot/create_share_link', {
+                method: 'POST',
+                body: JSON.stringify({ session_id: currentSessionId, ttl_hours: 24 })
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.share_url) {
+                throw new Error(data.error || 'Could not create share link.');
+            }
+            const fullUrl = window.location.origin + data.share_url;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(fullUrl).catch(() => {});
+            }
+            neoAlert(`Read-only expiring link (24h) copied to clipboard:\n\n${fullUrl}`, 'Session Share Link Ready', 'share');
+        } catch (err) {
+            console.error('[Share Error]', err);
+            neoAlert('Share link creation failed: ' + err.message, 'Share Error', 'error');
+        }
+    }
+
+    if (ui.btnExportPdf) ui.btnExportPdf.onclick = exportSessionPdf;
+    if (ui.btnShareSession) ui.btnShareSession.onclick = shareCurrentSession;
+
+    // Phase 7.1: Switch conversation branch
+    async function switchConversationBranch(targetMessageId) {
+        if (!targetMessageId || isProcessing) return;
+        try {
+            const resp = await fetchWithAuth('/chatbot/switch_branch', {
+                method: 'POST',
+                body: JSON.stringify({ session_id: currentSessionId, message_id: targetMessageId })
+            });
+            if (!resp.ok) throw new Error('Failed to switch branch');
+            await restoreSession();
+        } catch (err) {
+            console.error('[Branch Switch Error]', err);
+        }
+    }
+
+    function wireAiActions(actionsEl, { getMarkdown, getPromptText, getParentMessageId, branchMeta }) {
+        actionsEl.innerHTML = `
+            <button class="action-btn copy-btn" title="Copy response" aria-label="Copy response"><span class="material-symbols-outlined" style="font-size:14px">content_copy</span></button>
+            <button class="action-btn copy-md-btn" title="Copy as Markdown" aria-label="Copy as Markdown"><span class="material-symbols-outlined" style="font-size:14px">markdown</span></button>
+            <button class="action-btn pdf-btn" title="Export PDF report" aria-label="Export PDF report"><span class="material-symbols-outlined" style="font-size:14px">picture_as_pdf</span></button>
+            <button class="action-btn regen-btn" title="Regenerate branch" aria-label="Regenerate response"><span class="material-symbols-outlined" style="font-size:14px">refresh</span></button>
+            <button class="action-btn feedback-btn up" title="Helpful" aria-label="Mark helpful"><span class="material-symbols-outlined" style="font-size:14px">thumb_up</span></button>
+            <button class="action-btn feedback-btn down" title="Not helpful" aria-label="Mark not helpful"><span class="material-symbols-outlined" style="font-size:14px">thumb_down</span></button>
+        `;
+        const copyIcon = actionsEl.querySelector('.copy-btn span');
+        actionsEl.querySelector('.copy-btn').onclick = () => {
+            navigator.clipboard.writeText(getMarkdown());
+            copyIcon.textContent = 'check';
+            setTimeout(() => { copyIcon.textContent = 'content_copy'; }, 2000);
+        };
+        const mdIcon = actionsEl.querySelector('.copy-md-btn span');
+        actionsEl.querySelector('.copy-md-btn').onclick = () => {
+            navigator.clipboard.writeText(getMarkdown());
+            mdIcon.textContent = 'check';
+            setTimeout(() => { mdIcon.textContent = 'markdown'; }, 2000);
+        };
+        actionsEl.querySelector('.pdf-btn').onclick = () => exportSessionPdf();
+        actionsEl.querySelector('.regen-btn').onclick = () => {
+            const promptText = getPromptText();
+            const parentId = getParentMessageId();
+            if (!promptText) return;
+            if (parentId) {
+                sendMessage(promptText, { parentMessageId: parentId, branchMode: 'regen' });
+            } else {
+                ui.userInput.value = promptText;
+                sendMessage();
+            }
+        };
+        actionsEl.querySelectorAll('.feedback-btn').forEach(btn => {
+            btn.onclick = () => {
+                const isUp = btn.classList.contains('up');
+                btn.classList.toggle('is-up', isUp);
+                btn.classList.toggle('is-down', !isUp);
+                btn.parentElement.classList.add('is-rated');
+                submitFeedback(currentSessionId, isUp);
+            };
+        });
+        if (branchMeta && ChatCore && typeof ChatCore.renderBranchSwitcher === 'function') {
+            const switcher = ChatCore.renderBranchSwitcher({
+                branchIndex: branchMeta.branch_index || 1,
+                branchCount: branchMeta.branch_count || 1,
+                siblings: branchMeta.siblings || [],
+                onSwitch: (targetId) => switchConversationBranch(targetId)
+            });
+            if (switcher) actionsEl.appendChild(switcher);
+        }
+    }
+
     // --- Topology Graph Logic ---
     let networkInstance = null;
 
@@ -299,7 +494,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ui.commandCenter.classList.remove('open');
             ui.topologyModal.classList.add('show');
             
-            ui.topologyContainer.innerHTML = '<div style="color: white; padding: 20px; text-align: center;">Fetching topology data...</div>';
+            ui.topologyContainer.innerHTML = '<div class="topology-status-msg">Fetching topology data...</div>';
 
             try {
                 const response = await fetchWithAuth(`/chatbot/session/${currentSessionId}/graph`);
@@ -314,11 +509,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (data.success && data.graph_data && data.graph_data.nodes && data.graph_data.nodes.length > 0) {
                     renderTopology(data.graph_data);
                 } else {
-                    ui.topologyContainer.innerHTML = `<div style="color: #ef4444; padding: 20px; text-align: center;">No physical or logical topology data available for this session yet.</div>`;
+                    ui.topologyContainer.innerHTML = '<div class="topology-status-error">No physical or logical topology data available for this session yet.</div>';
                 }
             } catch (error) {
                 console.error("Graph Fetch Error:", error);
-                ui.topologyContainer.innerHTML = `<div style="color: #ef4444; padding: 20px; text-align: center;">Failed to retrieve topology data.<br><br><span style="font-size:0.7rem; opacity:0.8;">${error.message}</span></div>`;
+                ui.topologyContainer.innerHTML = '';
+                const errWrap = document.createElement('div');
+                errWrap.className = 'topology-status-error';
+                errWrap.textContent = 'Failed to retrieve topology data.';
+                const det = document.createElement('span');
+                det.className = 'topology-status-detail';
+                det.textContent = error && error.message ? error.message : '';
+                errWrap.appendChild(det);
+                ui.topologyContainer.appendChild(errWrap);
             }
         };
     }
@@ -445,19 +648,16 @@ document.addEventListener('DOMContentLoaded', () => {
         
         ui.uploadZone.addEventListener('dragover', (e) => {
             e.preventDefault();
-            ui.uploadZone.style.borderColor = 'var(--neo-blue)';
-            ui.uploadZone.style.background = 'rgba(59, 130, 246, 0.05)';
+            ui.uploadZone.classList.add('is-drag-over');
         });
 
         ui.uploadZone.addEventListener('dragleave', () => {
-            ui.uploadZone.style.borderColor = '';
-            ui.uploadZone.style.background = '';
+            ui.uploadZone.classList.remove('is-drag-over');
         });
 
         ui.uploadZone.addEventListener('drop', (e) => {
             e.preventDefault();
-            ui.uploadZone.style.borderColor = '';
-            ui.uploadZone.style.background = '';
+            ui.uploadZone.classList.remove('is-drag-over');
             if (e.dataTransfer.files.length > 0) {
                 ui.fileInput.files = e.dataTransfer.files;
                 handleFileSelect(e.dataTransfer.files[0]);
@@ -544,7 +744,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (e) {
             console.error(e);
             ui.uploadStatus.textContent = "Error: " + e.message;
-            ui.uploadStatus.style.color = "#ef4444";
+            ui.uploadStatus.classList.add('upload-status-error');
         } finally {
             isProcessing = false;
             ui.startBtn.querySelector('.spinner').style.display = 'none';
@@ -579,66 +779,32 @@ document.addEventListener('DOMContentLoaded', () => {
         document.body.removeChild(link);
     }
 
-    function scrollToBottom() {
+    // Phase 5.1 & 5.3: Smart sticky auto-scroller + Jump to latest button
+    const smartScroller = (ChatCore && typeof ChatCore.createSmartScroller === 'function')
+        ? ChatCore.createSmartScroller({
+            scrollEl: ui.messagesContainer,
+            jumpBtnEl: document.getElementById('jump-to-latest-btn'),
+            thresholdPx: 80
+        })
+        : null;
+
+    function scrollToBottom(force = false) {
+        if (smartScroller) {
+            if (force) smartScroller.forceScrollToBottom();
+            else smartScroller.scrollIfSticky();
+            return;
+        }
         requestAnimationFrame(() => {
-            ui.messagesContainer.scrollTop = ui.messagesContainer.scrollHeight;
+            if (ui.messagesContainer) ui.messagesContainer.scrollTop = ui.messagesContainer.scrollHeight;
         });
     }
 
-    let typingIndicatorInterval = null;
-    const statusMessages = [
-        "Consulting threat context indices...",
-        "Querying local database partitions...",
-        "Correlating scan reports...",
-        "Tracing potential exploit vectors...",
-        "Formulating response playbooks...",
-        "Analyzing compliance alignment...",
-        "Ranking vulnerabilities via TCTR engine...",
-        "Parsing network graph topology...",
-        "Evaluating risk severity models...",
-        "Drafting remediation steps...",
-        "Correlating vulnerability signatures...",
-        "Querying vector embeddings cache...",
-        "Cross-referencing CVE database records...",
-        "Constructing compromise logic chain...",
-        "Verifying network isolation boundaries...",
-        "Evaluating threat mitigation vectors...",
-        "Assessing lateral movement vectors...",
-        "Simulating attack path propagation...",
-        "Determining CVSS-v4 correction metrics...",
-        "Aggregating tool intelligence feeds...",
-        "Generating defensive hardening schemas...",
-        "Validating patch compliance levels...",
-        "Verifying system integrity telemetry..."
-    ];
-
     function showTypingIndicator() {
-        ui.typingIndicator.style.display = 'block';
-        if (ui.inputWrapper) {
-            ui.inputWrapper.classList.add('thinking');
-        }
-        const statusTextEl = ui.typingIndicator.querySelector('.typing-status-text');
-        if (statusTextEl) {
-            let idx = 0;
-            statusTextEl.textContent = statusMessages[idx];
-            if (typingIndicatorInterval) clearInterval(typingIndicatorInterval);
-            typingIndicatorInterval = setInterval(() => {
-                idx = (idx + 1) % statusMessages.length;
-                statusTextEl.textContent = statusMessages[idx];
-            }, 2000);
-        }
-        scrollToBottom();
+        scrollToBottom(true);
     }
 
     function hideTypingIndicator() {
-        ui.typingIndicator.style.display = 'none';
-        if (ui.inputWrapper) {
-            ui.inputWrapper.classList.remove('thinking');
-        }
-        if (typingIndicatorInterval) {
-            clearInterval(typingIndicatorInterval);
-            typingIndicatorInterval = null;
-        }
+        // Legacy no-op: inline pipeline pill inside the pending AI row handles active progress
     }
 
     function highlightThreats(text) {
@@ -651,26 +817,21 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Custom Markdown parsing with threat highlighting and report sectioning
-    function parseContent(text) {
-        if (!text) return "";
+    // Custom Markdown parsing with strict DOMPurify sanitization, threat highlighting and report sectioning
+    function parseContentWithActions(text) {
+        if (!text) return { html: "", actions: [], suggestions: [] };
         try {
-            // [PHASE 5] COLLECTION: Extract follow-up suggestions and actions before markdown parsing
-            const suggestions = [];
-            const actions = [];
-            
-            let processedText = text.replace(/(?:__|\*\*)*SUGGESTION(?:__|\*\*)*:\s*(.*?)(?=\n|$)/gi, (match, sText) => {
-                const cleanStr = sText.replace(/<\/?[^>]+(>|$)/g, "").trim();
-                if (cleanStr) suggestions.push(cleanStr);
-                return '';
-            });
+            const extracted = ChatCore
+                ? ChatCore.extractLegacyTags(text)
+                : { cleanText: text, suggestions: [], actions: [] };
+            let processedText = extracted.cleanText;
+            const actions = extracted.actions;
+            const suggestions = extracted.suggestions;
 
-            processedText = processedText.replace(/(?:__|\*\*)*ACTION(?:__|\*\*)*:\s*(.*?)\s*\|\s*(.*?)(?=\n|$)/gi, (match, label, prompt) => {
-                const cleanLabel = label.replace(/<\/?[^>]+(>|$)/g, "").trim();
-                const cleanPrompt = prompt.replace(/<\/?[^>]+(>|$)/g, "").trim();
-                if (cleanLabel && cleanPrompt) actions.push({ label: cleanLabel, prompt: cleanPrompt });
-                return '';
-            });
+            // Isolate grid/preset markers onto their own markdown paragraphs so marked.js never merges them with categories
+            processedText = processedText
+                .replace(/\[GRID_INTRO\]/g, '\n\n[GRID_INTRO]\n\n')
+                .replace(/\[SCAN_PRESETS\]/g, '\n\n[SCAN_PRESETS]\n\n');
 
 
             // ================================================================
@@ -761,7 +922,9 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             let rawHtml = marked.parse(processedText);
-            let html = typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(rawHtml, { ADD_ATTR: ['target', 'style', 'class'] }) : rawHtml;
+            let html = ChatCore
+                ? ChatCore.sanitizeHtml(rawHtml)
+                : (typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(rawHtml) : rawHtml);
             const tempDiv = document.createElement('div');
             tempDiv.innerHTML = html;
 
@@ -980,152 +1143,29 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
             });
 
-            // --- PASS 7: Code Container Standardization (preserved) ---
-            tempDiv.querySelectorAll('pre').forEach(pre => {
-                if (pre.closest('.code-container')) return;
-                const container = document.createElement('div');
-                container.className = 'code-container';
-                const copyBtn = document.createElement('button');
-                copyBtn.className = 'copy-code-btn';
-                copyBtn.innerHTML = '<span class="material-symbols-outlined" style="font-size:14px">content_copy</span> Copy';
-                pre.parentNode.insertBefore(container, pre);
-                container.appendChild(pre);
-                container.appendChild(copyBtn);
-            });
-
-            // --- PASS 8: Scheduling Options Grid ---
-            // Detects [MISSION_PRESETS] marker and transforms the associated list into a grid.
-            tempDiv.querySelectorAll('p, div, h4').forEach(el => {
-              const text = el.innerText.trim();
-              if (text.includes('[MISSION_PRESETS]')) {
-                // Find the nearest UL after this element
-                let ul = el.nextElementSibling;
-                while (ul && ul.tagName !== 'UL' && ul.tagName !== 'OL') {
-                    // Stop if we hit another header or divider
-                    if (['H2', 'H3', 'DIV'].includes(ul.tagName) && ul.className.includes('divider')) break;
-                    ul = ul.nextElementSibling;
-                }
-
-                if (ul && (ul.tagName === 'UL' || ul.tagName === 'OL')) {
-                  const grid = document.createElement('div');
-                  grid.className = 'scheduling-grid';
-                  
-                  ul.querySelectorAll('li').forEach(li => {
-                    const liText = li.innerText.trim();
-                    const [label, ...descParts] = liText.split(':');
-                    const desc = descParts.join(':').trim();
-                    
-                    const tile = document.createElement('div');
-                    tile.className = 'freq-option';
-                    
-                    let icon = 'schedule';
-                    const l = label.toLowerCase();
-                    if (l.includes('daily')) icon = 'event_repeat';
-                    if (l.includes('weekly')) icon = 'calendar_view_week';
-                    if (l.includes('monthly')) icon = 'calendar_month';
-                    if (l.includes('once') || l.includes('shot')) icon = 'timer_10_alt_1';
-                    if (l.includes('periodic')) icon = 'update';
-
-                    tile.innerHTML = `
-                      <span class="material-symbols-outlined">${icon}</span>
-                      <span class="freq-label">${label.trim()}</span>
-                      <span class="freq-desc">${desc}</span>
-                    `;
-                    grid.appendChild(tile);
-                  });
-                  
-                  // Hide the marker element and replace the list with the grid
-                  el.style.display = 'none';
-                  ul.replaceWith(grid);
-                }
-              }
-            });
-
-            // --- PASS 8.5: Security Tools Grid (Multi-Category) ---
-            // Detects [SCAN_PRESETS] marker and transforms segregated lists into tool grids.
-            tempDiv.querySelectorAll('p, div, h4').forEach(el => {
-              const text = el.innerText.trim();
-              if (text.includes('[SCAN_PRESETS]')) {
-                let next = el.nextElementSibling;
-                const groups = [];
-                let currentCategory = null;
-
-                while (next) {
-                    // Stop if we hit a major section divider or another hidden/system element
-                    if (['H2', 'DIV'].includes(next.tagName) && (next.className.includes('divider') || next.className.includes('msg-actions'))) break;
-                    
-                    const inner = next.innerText.trim();
-                    if (!inner) {
-                        next = next.nextElementSibling;
-                        continue;
-                    }
-
-                    // Detection logic for Category Headers vs Lists
-                    if ((next.tagName === 'P' && next.querySelector('strong') && inner.length < 60) || (next.tagName === 'H4' || next.tagName === 'H5')) {
-                        currentCategory = inner.replace(/^\*+|\*+$/g, ''); // Clean markdown bold
-                        next.style.display = 'none';
-                    } else if (next.tagName === 'UL' || next.tagName === 'OL') {
-                        groups.push({ category: currentCategory, ul: next });
-                        currentCategory = null; 
-                        next.style.display = 'none';
-                    } else if (inner.includes('[SCAN_PRESETS]')) {
-                        next.style.display = 'none';
-                    } else if (next.tagName === 'P' && inner.length < 50 && !inner.includes(':')) {
-                        // Likely a plain text category header
-                        currentCategory = inner;
-                        next.style.display = 'none';
-                    } else {
-                        // If we hit random text that isn't a header or list, we might have exited the preset area
-                        break; 
-                    }
-                    
-                    next = next.nextElementSibling;
-                }
-
-                if (groups.length > 0) {
+            // --- PASS 7: Code Container & Table Scroll Standardization ---
+            if (ChatCore && typeof ChatCore.enhanceCodeBlocks === 'function') {
+                ChatCore.enhanceCodeBlocks(tempDiv, { collapseLines: 25 });
+            } else {
+                tempDiv.querySelectorAll('pre').forEach(pre => {
+                    if (pre.closest('.code-container')) return;
                     const container = document.createElement('div');
-                    container.className = 'security-tools-container';
-                    container.style.marginBottom = '1.25rem';
-                    
-                    groups.forEach(group => {
-                        const grid = document.createElement('div');
-                        grid.className = 'scheduling-grid security-tools-grid';
-                        
-                        group.ul.querySelectorAll('li').forEach(li => {
-                            const liText = li.innerText.trim();
-                            const [label, ...descParts] = liText.split(':');
-                            const desc = descParts.join(':').trim();
-                            
-                            const tile = document.createElement('div');
-                            tile.className = 'freq-option'; 
-                            
-                            let icon = 'security';
-                            const l = label.toLowerCase();
-                            if (l.includes('nmap')) icon = 'radar';
-                            if (l.includes('zap')) icon = 'bug_report';
-                            if (l.includes('ssl') || l.includes('tls')) icon = 'lock_reset';
-                            if (l.includes('sql')) icon = 'database';
-                            if (l.includes('sniffer') || l.includes('packet')) icon = 'settings_input_antenna';
-                            if (l.includes('api')) icon = 'api';
-                            if (l.includes('killchain') || l.includes('kill chain')) icon = 'account_tree';
-                            if (l.includes('semgrep') || l.includes('sast')) icon = 'terminal';
+                    container.className = 'code-container';
+                    pre.parentNode.insertBefore(container, pre);
+                    container.appendChild(pre);
+                });
+            }
+            if (ChatCore && typeof ChatCore.enhanceTables === 'function') {
+                ChatCore.enhanceTables(tempDiv);
+            }
 
-                            tile.innerHTML = `
-                              <span class="material-symbols-outlined">${icon}</span>
-                              <span class="freq-label">${label.trim()}</span>
-                              <span class="freq-desc">${desc}</span>
-                            `;
-                            grid.appendChild(tile);
-                        });
-                        
-                        container.appendChild(grid);
-                    });
-                    
-                    el.style.display = 'none';
-                    el.after(container);
-                }
-              }
-            });
+            // --- PASS 8 & 8.5: Bento Scheduling & Security Scanner Cards (Phase 3.1) ---
+            if (ChatCore && typeof ChatCore.buildSchedulingGrid === 'function') {
+                ChatCore.buildSchedulingGrid(tempDiv);
+            }
+            if (ChatCore && typeof ChatCore.buildSecurityToolsGrid === 'function') {
+                ChatCore.buildSecurityToolsGrid(tempDiv);
+            }
 
             // --- PASS 9: Smart Suggestions ---
             tempDiv.querySelectorAll('p, div, blockquote').forEach(el => {
@@ -1174,163 +1214,232 @@ document.addEventListener('DOMContentLoaded', () => {
                 el.style.setProperty('font-family', FONT_MONO, 'important');
             });
 
-            // --- PASS 11: Render Follow-up Tray (Suggestions & Actions) ---
-            if (suggestions.length > 0 || actions.length > 0) {
-                let trayHtml = '<div class="ai-followup-tray" style="display: flex; flex-direction: column; gap: 1rem; margin-top: 1rem;">';
-
-                // Add Suggestions (Grouped into a single minimal banner)
-                if (suggestions.length > 0) {
-                    trayHtml += `
-                        <div class="ai-followup-suggestion" style="display: flex; gap: 12px; padding: 16px; background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 8px; margin-bottom: 0.5rem; color: #f8fafc; font-size: 0.85rem; line-height: 1.6;">
-                            <span class="material-symbols-outlined" style="color: rgba(255, 255, 255, 0.6); font-size: 1.2rem; flex-shrink: 0; margin-top: 2px;">lightbulb</span>
-                            <div style="flex: 1;">
-                                <div style="font-family: var(--font-code); font-size: 0.65rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.1em; opacity: 0.5; margin-bottom: 8px;">Recommendations</div>
-                                <ul style="margin: 0; padding-left: 1.2rem; display: flex; flex-direction: column; gap: 6px;">`;
-                    suggestions.forEach(s => {
-                        trayHtml += `<li style="opacity: 0.9;">${s}</li>`;
-                    });
-                    trayHtml += `
-                                </ul>
-                            </div>
-                        </div>`;
-                }
-
-                // Add Actions (Flex wrap layout side-by-side)
-                if (actions.length > 0) {
-                    trayHtml += '<div class="ai-actions-group" style="display: flex; flex-wrap: wrap; gap: 12px;">';
-                    actions.forEach(a => {
-                        trayHtml += `
-                            <div class="ai-followup-card action" style="flex: 1 1 calc(50% - 12px); min-width: 280px; margin: 0;" data-prompt="${encodeURIComponent(a.prompt)}">
-                                <span class="material-symbols-outlined card-icon">bolt</span>
-                                <div class="card-content">
-                                    <span class="card-label">${a.label}</span>
-                                    <span class="card-text">${a.prompt}</span>
-                                </div>
-                            </div>`;
-                    });
-                    trayHtml += '</div>';
-                }
-
-                trayHtml += '</div>';
-                tempDiv.innerHTML += trayHtml;
-            }
-
-            return highlightThreats(tempDiv.innerHTML);
+            return { html: highlightThreats(tempDiv.innerHTML), actions, suggestions };
         } catch (e) {
             console.error("Markdown parsing error:", e);
-            return text;
+            return { html: ChatCore ? ChatCore.escapeHtml(text) : text, actions: [], suggestions: [] };
+        }
+    }
+
+    function parseContent(text) {
+        return parseContentWithActions(text).html;
+    }
+
+    function mountFollowupPills(bubble, items, isLatest = true) {
+        if (!bubble || !ChatCore || typeof ChatCore.renderFollowupPills !== 'function') return;
+        bubble.querySelectorAll('.followup-pills').forEach(el => el.remove());
+        if (!Array.isArray(items) || items.length === 0) return;
+
+        const pillsEl = ChatCore.renderFollowupPills(items, (promptText) => {
+            if (!ui.userInput || isProcessing) return;
+            ui.userInput.value = promptText;
+            ui.userInput.focus();
+            if (typeof autoResizeInput === 'function') autoResizeInput();
+            else ui.userInput.dispatchEvent(new Event('input', { bubbles: true }));
+            sendMessage();
+        }, { historyRoot: ui.chatHistory, isLatest });
+
+        if (pillsEl) {
+            bubble.appendChild(pillsEl);
+        }
+    }
+
+    // Phase 6.2 & 6.3: Inspector Panel + Auto-Linked Entity Popover
+    const inspectorPanel = (ChatCore && typeof ChatCore.createInspectorPanel === 'function')
+        ? ChatCore.createInspectorPanel({
+            panelEl: document.getElementById('inspector-panel'),
+            isSheet: false,
+            onFetchRaw: async (rawRef) => {
+                try {
+                    const r = await fetchWithAuth('/chatbot/get_raw_output?raw_ref=' + encodeURIComponent(rawRef));
+                    if (r && r.ok) {
+                        const d = await r.json();
+                        return d.content || '';
+                    }
+                } catch (e) {}
+                return 'Unable to fetch raw output.';
+            },
+            onFix: (finding) => {
+                if (!ui.userInput || isProcessing) return;
+                const refId = [finding.cwe, ...(finding.cve || [])].filter(Boolean).join(', ');
+                ui.userInput.value = `Provide concrete remediation steps and verification commands for "${finding.title}"${refId ? ' (' + refId + ')' : ''} on ${finding.asset || 'target'}.`;
+                if (typeof autoResizeInput === 'function') autoResizeInput();
+                sendMessage();
+            }
+        })
+        : null;
+
+    const entityPopover = (ChatCore && typeof ChatCore.createEntityPopoverController === 'function')
+        ? ChatCore.createEntityPopoverController({
+            popoverEl: document.getElementById('entity-popover'),
+            onLookup: async (val, kind) => {
+                const r = await fetchWithAuth('/chatbot/entity_lookup?entity=' + encodeURIComponent(val));
+                if (r && r.ok) {
+                    const d = await r.json();
+                    return d.summary || '';
+                }
+                return '';
+            },
+            onScanEntity: (val) => {
+                if (quickLaunchController) {
+                    ChatCore.saveLastTarget('nmap', val);
+                    quickLaunchController.open('nmap');
+                }
+            },
+            onAskPrompt: (promptText) => {
+                if (!ui.userInput || isProcessing) return;
+                ui.userInput.value = promptText;
+                if (typeof autoResizeInput === 'function') autoResizeInput();
+                sendMessage();
+            },
+            onViewEntity: (val, kind, summaryText) => {
+                if (!inspectorPanel) return;
+                inspectorPanel.open({
+                    id: 'entity-' + val.replace(/[^a-z0-9_-]/gi, '-'),
+                    title: val,
+                    severity: 'info',
+                    cvss: null,
+                    cwe: null,
+                    cve: kind === 'cve' ? [val] : [],
+                    asset: kind === 'cve' ? '' : val,
+                    evidence: summaryText,
+                    remediation: 'Inspect recent scans or trigger an Nmap/ZAP check on this entity.',
+                    status: 'existing'
+                });
+            }
+        })
+        : null;
+
+    function mountBubbleFindings(bubble, findings, scanDiff, toolArgs, beforeEl) {
+        if (!bubble || !ChatCore || typeof ChatCore.renderFindingsGroup !== 'function') return;
+        bubble.querySelectorAll('.findings-section').forEach(el => el.remove());
+        if (!Array.isArray(findings) || findings.length === 0) return;
+
+        const groupEl = ChatCore.renderFindingsGroup(findings, scanDiff, {
+            onFix: (finding) => {
+                if (!ui.userInput || isProcessing) return;
+                const refId = [finding.cwe, ...(finding.cve || [])].filter(Boolean).join(', ');
+                ui.userInput.value = `Provide concrete remediation steps and patch commands for "${finding.title}"${refId ? ' (' + refId + ')' : ''} on ${finding.asset || 'target'}.`;
+                if (typeof autoResizeInput === 'function') autoResizeInput();
+                sendMessage();
+            },
+            onRescan: (finding) => {
+                const targetVal = (toolArgs && (toolArgs.target_ip || toolArgs.target_url || toolArgs.target))
+                    || (finding.asset ? String(finding.asset).split(':')[0] : '');
+                if (quickLaunchController) {
+                    const guessedTool = String(finding.asset || '').startsWith('http') ? 'zap' : 'nmap';
+                    if (targetVal) ChatCore.saveLastTarget(guessedTool, targetVal);
+                    quickLaunchController.open(guessedTool);
+                }
+            },
+            onIgnore: async (finding, ignored) => {
+                try {
+                    await fetchWithAuth('/chatbot/finding_action', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                            finding_id: finding.id,
+                            action: ignored ? 'ignore' : 'unignore',
+                            title: finding.title
+                        })
+                    });
+                } catch (e) {}
+            },
+            onOpenDetails: (finding, triggerBtn, allList, diffObj) => {
+                if (inspectorPanel) {
+                    inspectorPanel.open(finding, triggerBtn, allList, diffObj);
+                }
+            },
+            onTicket: (finding) => {
+                if (ticketModal) {
+                    ticketModal.open(finding);
+                }
+            }
+        });
+
+        if (groupEl) {
+            if (entityPopover) entityPopover.bindRoot(groupEl);
+            if (beforeEl && beforeEl.parentNode === bubble) {
+                bubble.insertBefore(groupEl, beforeEl);
+            } else {
+                bubble.appendChild(groupEl);
+            }
+        }
+
+        // Phase 6.2: Deep-link restoration (#inspector=<finding_id>)
+        if (inspectorPanel && !inspectorPanel.isOpen() && window.location.hash && window.location.hash.startsWith('#inspector=')) {
+            const targetId = decodeURIComponent(window.location.hash.slice('#inspector='.length));
+            const match = findings.find(f => f && f.id === targetId);
+            if (match) {
+                inspectorPanel.open(match, null, findings, scanDiff);
+            }
         }
     }
 
 
-    // [NEW] Global listener for copy code buttons
-    document.addEventListener('click', (e) => {
-        const btn = e.target.closest('.copy-code-btn');
-        if (btn) {
-            const pre = btn.parentElement.querySelector('pre');
-            if (pre) {
-                const code = pre.innerText;
-                navigator.clipboard.writeText(code).then(() => {
-                    const originalHTML = btn.innerHTML;
-                    btn.classList.add('copied');
-                    btn.innerHTML = '<span class="material-symbols-outlined" style="font-size:14px">check</span> Copied!';
-                    setTimeout(() => {
-                        btn.classList.remove('copied');
-                        btn.innerHTML = originalHTML;
-                    }, 2000);
+    // Bind delegated copy, line-wrap toggle, and >25-line collapse/expand handlers
+    if (ChatCore && typeof ChatCore.bindCodeBlockControls === 'function') {
+        ChatCore.bindCodeBlockControls();
+    }
+
+    // Phase 3.2 & 3.3: Quick-Launch Bar anchored above composer + authorization audit
+    const quickLaunchController = (ChatCore && typeof ChatCore.createQuickLaunchController === 'function')
+        ? ChatCore.createQuickLaunchController({
+            containerEl: document.getElementById('quick-launch-slot'),
+            isSheet: false,
+            onLaunch: (promptText) => {
+                if (!ui.userInput || isProcessing) return;
+                ui.userInput.value = promptText;
+                if (typeof autoResizeInput === 'function') autoResizeInput();
+                sendMessage();
+            },
+            onAuthorizeLog: async (payload) => {
+                await fetchWithAuth('/chatbot/log_scan_authorization', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
                 });
             }
-        }
-    });
+        })
+        : null;
 
-    // [NEW] Global listener for Interactive Security Grid Cards and Suggestions
+    // Interactive Bento Scanner Cards & Scheduling Presets
     document.addEventListener('click', (e) => {
-        // [PHASE 5: Enhanced Follow-up Cards]
-        const followupCard = e.target.closest('.ai-followup-card');
-        if (followupCard && ui.userInput) {
-            const isAction = followupCard.classList.contains('action');
-            const dataAttr = isAction ? 'data-prompt' : 'data-suggestion';
-            const messageText = decodeURIComponent(followupCard.getAttribute(dataAttr));
-            
-            ui.userInput.value = messageText;
-            ui.userInput.focus();
-            if (typeof autoResizeInput === 'function') autoResizeInput();
-            else ui.userInput.dispatchEvent(new Event('input', { bubbles: true }));
-            
-            // Visual feedback
-            followupCard.style.transform = 'scale(0.98) translateX(2px)';
-            followupCard.style.borderColor = isAction ? 'var(--neo-blue)' : '#10b981';
-            
-            setTimeout(() => {
-                if (ui.sendBtn && !ui.sendBtn.disabled) {
-                    ui.sendBtn.click();
-                } else {
-                    sendMessage();
-                }
-            }, 100);
+        const tile = e.target.closest('.freq-option');
+        if (!tile) return;
+
+        const labelEl = tile.querySelector('.freq-label');
+        const label = labelEl ? labelEl.innerText.trim() : '';
+        const toolId = tile.getAttribute('data-tool-id') || (ChatCore ? ChatCore.detectToolId(label) : null);
+
+        if (toolId && quickLaunchController) {
+            quickLaunchController.open(toolId);
             return;
         }
 
-        const tile = e.target.closest('.freq-option');
-        if (!tile || !ui.userInput) return;
-
-        const labelEl = tile.querySelector('.freq-label');
-        if (!labelEl) return;
-
-        const label = labelEl.innerText.trim();
+        if (!ui.userInput) return;
         const l = label.toLowerCase();
         let template = "";
-
-        // --- SCANNER TEMPLATES (Structured) ---
-        if (l.includes('nmap')) {
-            template = "Initiate Nmap Security Scan:\n- Target IP: [IP_OR_HOST]\n- Protocol: [TCP/UDP]\n- Scan Type: [default/os/aggressive/vuln/etc]\n- Timing: [4]";
-        } else if (l.includes('zap')) {
-            template = "Perform ZAP Application Audit:\n- Target URL: [URL_HERE]\n- Scan Mode: [Quick Scan/Full Scan/Deep Scan]\n- AJAX Spider: [false]";
-        } else if (l.includes('ssl') || l.includes('tls')) {
-            template = "Execute SSL/TLS Protocol Check:\n- Target Host: [DOMAIN_HERE]";
-        } else if (l.includes('sql')) {
-            template = "Launch SQL Injection Audit:\n- Target URL: [VULN_ENDPOINT]\n- Scan Mode: [quick/full/deep]\n- Risk Level: [3]\n- Scan Level: [3]\n- Check WAF: [true]";
-        } else if (l.includes('sniffer') || l.includes('packet')) {
-            template = "Deploy Packet Sniffer Module:\n- Target IP: [IP_HERE]\n- Duration: [60 seconds]\n- Max Packets: [1000]";
-        } else if (l.includes('api')) {
-            template = "Initiate API Security Audit:\n- Target URL: [BASE_URL]\n- Definition URL: [SWAGGER_JSON_URL]\n- Auth Token: [OPTIONAL_TOKEN]";
-        } else if (l.includes('killchain') || l.includes('kill chain')) {
-            template = "Launch Full Kill Chain Audit:\n- Target: [TARGET_IDENTIFIER]\n- Profile: [Recon Only/Network Audit/Web Audit/Full Scan]\n- Aggression: [Normal/Stealth/Attack]";
-        } else if (l.includes('semgrep') || l.includes('sast')) {
-            template = "Execute Semgrep SAST Scan:\n- Repository URL: [GIT_URL]";
-        } 
-        // --- SCHEDULING TEMPLATES ---
-        else if (l.includes('one-shot') || l.includes('once')) {
-            template = "Schedule a one-shot scan for [TOOL] on target [TARGET] at [TIME].";
+        if (l.includes('one-shot') || l.includes('once')) {
+            template = "Schedule a one-shot scan for nmap on target ";
         } else if (l.includes('daily')) {
-            template = "Set up a daily recurring scan for [TOOL] on target [TARGET] at [TIME].";
+            template = "Schedule a daily recurring scan for nmap on target ";
         } else if (l.includes('weekly')) {
-            template = "Orchestrate a weekly security audit for [TOOL] on target [TARGET] every [DAY_OF_WEEK] at [TIME].";
+            template = "Schedule a weekly security audit for nmap on target ";
         } else if (l.includes('monthly')) {
-            template = "Establish a monthly periodic scan for [TOOL] on target [TARGET] (Day: [1-31], Time: [TIME]).";
+            template = "Schedule a monthly periodic scan for nmap on target ";
         } else if (l.includes('periodic') || l.includes('recurring')) {
-            template = "Configure a periodic scan mission for [TOOL] on target [TARGET] every [N] [hours/days].";
+            template = "Configure a periodic scan mission on target ";
         }
 
         if (template) {
             ui.userInput.value = template;
             ui.userInput.focus();
-            
-            // Trigger auto-resize if the function exists
-            if (typeof autoResizeInput === 'function') {
-                autoResizeInput();
-            } else {
-                // Manual trigger for the input event to activate any existing listeners
-                ui.userInput.dispatchEvent(new Event('input', { bubbles: true }));
-            }
-            
-            // Subtle visual feedback on the tile
-            tile.style.borderColor = 'var(--neo-blue)';
-            setTimeout(() => { tile.style.borderColor = ''; }, 400);
+            if (typeof autoResizeInput === 'function') autoResizeInput();
+            else ui.userInput.dispatchEvent(new Event('input', { bubbles: true }));
         }
     });
 
-    function addMessage(role, text, animate = true, attachments = []) {
+    function addMessage(role, text, animate = true, attachments = [], structuredParts = null, isLatestMessage = true, msgMeta = null) {
         ui.welcomeState.style.display = 'none';
 
         // Suppress the raw [ANALYSIS_TRIGGER] from being RENDERED
@@ -1343,62 +1452,72 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        // --- RESTORATION LOGIC: Check for Action Metadata ---
-        let cleanText = text;
+        // --- RESTORATION LOGIC: Check for Action Metadata & Structured Parts ---
+        let cleanText = text || "";
         let metadataAction = null;
-        if (text.includes("__METADATA_ACTION__:")) {
-            const parts = text.split("__METADATA_ACTION__:");
+        if (cleanText.includes("__METADATA_ACTION__:")) {
+            const parts = cleanText.split("__METADATA_ACTION__:");
             cleanText = parts[0].trim();
             try {
                 metadataAction = JSON.parse(parts[1]);
             } catch(e) { console.error("Restore metadata parse error:", e); }
         }
+        if (!metadataAction && structuredParts && Array.isArray(structuredParts.tool_calls) && structuredParts.tool_calls.length > 0) {
+            metadataAction = structuredParts.tool_calls[0];
+        }
 
-        // If the AI message is empty and it's an action, we might skip the AI bubble 
-        // and just show the action bubble, but only if it's not a restore or if we want to keep it clean.
+        // If the AI message is empty and it's an action, skip empty bubble on restore
         if (cleanText === "" && metadataAction && !animate) {
              return metadataAction;
         }
 
         const row = document.createElement('div');
         row.className = `msg-row ${role}`;
+        row.dataset.rawMarkdown = cleanText;
+        if (msgMeta && msgMeta.id != null) {
+            row.dataset.msgId = String(msgMeta.id);
+        }
+        if (msgMeta && msgMeta.parent_id !== undefined) {
+            row.dataset.parentId = msgMeta.parent_id == null ? '' : String(msgMeta.parent_id);
+        }
         
         const bubble = document.createElement('div');
         bubble.className = 'msg-bubble';
+        if (isLatestMessage) {
+            ui.chatHistory.querySelectorAll('.msg-row.is-latest').forEach(prev => prev.classList.remove('is-latest'));
+            row.classList.add('is-latest');
+        }
         
         if (role === 'system') {
             row.classList.add('unbounded');
         } else {
-            if (role === 'ai') row.classList.add('unbounded');
+            if (role === 'ai' || role === 'assistant') row.classList.add('unbounded');
 
-            const identity = document.createElement('div');
-            identity.className = 'msg-identity';
-            
             if (role === 'ai' || role === 'assistant') {
-                identity.classList.add('ai-identity');
-                identity.innerHTML = `<span>NETSHIELD AI</span>`;
+                const modelUsed = (structuredParts && structuredParts.used_mode) || '';
+                const identity = (ChatCore && typeof ChatCore.createAiIdentity === 'function')
+                    ? ChatCore.createAiIdentity(modelUsed)
+                    : (() => {
+                        const fallback = document.createElement('div');
+                        fallback.className = 'msg-identity ai-identity';
+                        fallback.textContent = 'NetShield AI';
+                        return fallback;
+                    })();
+                bubble.appendChild(identity);
             } else {
+                const identity = document.createElement('div');
+                identity.className = 'msg-identity';
                 const icon = role === 'user' ? 'person' : 'terminal';
                 const label = role === 'user' ? 'ANALYST' : 'SECURITY LOG';
                 identity.innerHTML = `<span class="material-symbols-outlined">${icon}</span> ${label}`;
+                bubble.appendChild(identity);
             }
-            
-            bubble.appendChild(identity);
         }
         
-        // Create content container
+        // Create content container (typography driven by chat-tokens.css & chat-components.css)
         const contentDiv = document.createElement('div');
         contentDiv.className = 'markdown-content';
 
-        // Use IBM Plex Sans for the main bubble container
-        const BUBBLE_FONT = "'IBM Plex Sans', sans-serif";
-        contentDiv.style.setProperty('font-family', BUBBLE_FONT, 'important');
-        contentDiv.style.setProperty('font-size', '0.935rem', 'important');
-        contentDiv.style.setProperty('line-height', '1.65', 'important');
-        contentDiv.style.setProperty('letter-spacing', '0', 'important');
-
-
-        
         let displayContext = cleanText;
         if (role === 'system' && displayContext.includes("SYSTEM_NOTIFICATION:")) {
             displayContext = displayContext.replace("SYSTEM_NOTIFICATION:", "**STATUS:**")
@@ -1406,9 +1525,13 @@ document.addEventListener('DOMContentLoaded', () => {
                                           .replace("Summary: ", "\n\n---\n\n");
         }
 
-        contentDiv.innerHTML = parseContent(displayContext);
+        const parsed = parseContentWithActions(displayContext);
+        contentDiv.innerHTML = parsed.html;
+        if (entityPopover && (role === 'ai' || role === 'assistant' || role === 'system')) {
+            entityPopover.bindRoot(contentDiv);
+        }
         
-        // --- Render Attachments if present ---
+        // --- Render Attachments if present (DOM APIs, safe filenames) ---
         if (attachments && attachments.length > 0) {
             const attachContainer = document.createElement('div');
             attachContainer.className = 'msg-attachments';
@@ -1417,65 +1540,123 @@ document.addEventListener('DOMContentLoaded', () => {
                 const card = document.createElement('div');
                 card.className = 'msg-attachment-card';
                 
-                const url = a.url || a.previewUrl; // Handle both history and live
+                const url = a.url || a.previewUrl || '';
                 
                 if (a.type === 'image') {
-                    card.innerHTML = `<img src="${url}" alt="Attachment" />`;
+                    const img = document.createElement('img');
+                    img.src = url;
+                    img.alt = a.name || 'Attachment';
+                    card.appendChild(img);
                 } else {
                     card.classList.add('doc-type');
-                    const icon = a.type === 'pcap' ? 'settings_input_component' : 'description';
-                    card.innerHTML = `
-                        <span class="material-symbols-outlined" style="font-size: 1.5rem;">${icon}</span>
-                        <div class="file-name">${a.name}</div>
-                    `;
+                    const iconSpan = document.createElement('span');
+                    iconSpan.className = 'material-symbols-outlined';
+                    iconSpan.textContent = a.type === 'pcap' ? 'settings_input_component' : 'description';
+                    const nameDiv = document.createElement('div');
+                    nameDiv.className = 'file-name';
+                    nameDiv.textContent = a.name || 'Document';
+                    card.appendChild(iconSpan);
+                    card.appendChild(nameDiv);
                 }
                 attachContainer.appendChild(card);
             });
-            row.appendChild(attachContainer); // Append to ROW (above bubble)
+            row.appendChild(attachContainer);
         }
 
         bubble.appendChild(contentDiv);
 
         if (role === 'ai' || role === 'assistant' || role === 'system') {
-            // Enable actions for all AI and System summary responses
             const actions = document.createElement('div');
-                actions.className = 'msg-actions';
-                actions.innerHTML = `
-                    <button class="action-btn copy-btn" title="Copy response"><span class="material-symbols-outlined" style="font-size:14px">content_copy</span></button>
-                    <button class="action-btn regen-btn" title="Regenerate"><span class="material-symbols-outlined" style="font-size:14px">refresh</span></button>
-                    <button class="action-btn feedback-btn up" title="Helpful"><span class="material-symbols-outlined" style="font-size:14px">thumb_up</span></button>
-                    <button class="action-btn feedback-btn down" title="Not helpful"><span class="material-symbols-outlined" style="font-size:14px">thumb_down</span></button>
-                `;
-                actions.querySelector('.copy-btn').onclick = () => {
-                    navigator.clipboard.writeText(cleanText);
-                    const icon = actions.querySelector('.copy-btn span');
-                    icon.textContent = 'check';
-                    setTimeout(() => icon.textContent = 'content_copy', 2000);
-                };
+            actions.className = 'msg-actions';
+            const capturedUserPrompt = lastUserMessage;
+            const capturedParentId = (msgMeta && msgMeta.parent_id != null) ? msgMeta.parent_id : lastUserMsgId;
+            wireAiActions(actions, {
+                getMarkdown: () => cleanText,
+                getPromptText: () => capturedUserPrompt || lastUserMessage,
+                getParentMessageId: () => capturedParentId,
+                branchMeta: msgMeta
+            });
 
-                actions.querySelector('.regen-btn').onclick = () => {
-                    ui.userInput.value = lastUserMessage;
-                    sendMessage();
-                };
+            if (structuredParts && Array.isArray(structuredParts.findings) && structuredParts.findings.length > 0) {
+                const toolArgs = (structuredParts.tool_calls && structuredParts.tool_calls[0]) ? structuredParts.tool_calls[0].parameters : null;
+                mountBubbleFindings(bubble, structuredParts.findings, structuredParts.scan_diff || null, toolArgs, null);
+            }
 
-                actions.querySelectorAll('.feedback-btn').forEach(btn => {
-                    btn.onclick = () => {
-                        const isUp = btn.classList.contains('up');
-                        btn.style.color = isUp ? '#10b981' : '#ef4444';
-                        btn.parentElement.style.opacity = '1';
-                        submitFeedback(currentSessionId, isUp);
-                    };
-                });
+            bubble.appendChild(actions);
 
-                bubble.appendChild(actions);
+            // Phase 1.2 DOM Order: Follow-up pill chips placed BELOW .msg-actions
+            const followupItems = (structuredParts && Array.isArray(structuredParts.followups) && structuredParts.followups.length > 0)
+                ? structuredParts.followups
+                : parsed.actions;
+            mountFollowupPills(bubble, followupItems, isLatestMessage);
         } else {
             lastUserMessage = cleanText;
+            lastUserRow = row;
+            if (msgMeta && msgMeta.id != null) {
+                lastUserMsgId = msgMeta.id;
+            }
+            const userControls = document.createElement('div');
+            userControls.className = 'user-msg-edit-row';
+            const editBtn = document.createElement('button');
+            editBtn.type = 'button';
+            editBtn.className = 'action-btn edit-msg-btn';
+            editBtn.title = 'Edit message to create branch';
+            editBtn.setAttribute('aria-label', 'Edit message');
+            editBtn.innerHTML = '<span class="material-symbols-outlined" style="font-size:14px">edit</span>';
+            editBtn.onclick = () => {
+                if (isProcessing || bubble.querySelector('.msg-edit-box')) return;
+                const editBox = document.createElement('div');
+                editBox.className = 'msg-edit-box';
+                const ta = document.createElement('textarea');
+                ta.className = 'msg-edit-textarea';
+                ta.value = cleanText;
+                const btnRow = document.createElement('div');
+                btnRow.className = 'msg-edit-actions';
+                const cancelBtn = document.createElement('button');
+                cancelBtn.type = 'button';
+                cancelBtn.className = 'btn-secondary';
+                cancelBtn.textContent = 'Cancel';
+                const saveBtn = document.createElement('button');
+                saveBtn.type = 'button';
+                saveBtn.className = 'btn-primary';
+                saveBtn.textContent = 'Save & Branch';
+                cancelBtn.onclick = () => {
+                    editBox.remove();
+                    contentDiv.style.display = '';
+                };
+                saveBtn.onclick = () => {
+                    const nextVal = ta.value.trim();
+                    if (!nextVal) return;
+                    editBox.remove();
+                    contentDiv.style.display = '';
+                    const pIdRaw = row.dataset.parentId;
+                    const pId = (pIdRaw !== undefined && pIdRaw !== '') ? Number(pIdRaw) : null;
+                    sendMessage(nextVal, { parentMessageId: pId, branchMode: 'edit', editedRow: row });
+                };
+                btnRow.appendChild(cancelBtn);
+                btnRow.appendChild(saveBtn);
+                editBox.appendChild(ta);
+                editBox.appendChild(btnRow);
+                contentDiv.style.display = 'none';
+                bubble.insertBefore(editBox, userControls);
+                ta.focus();
+            };
+            userControls.appendChild(editBtn);
+            if (msgMeta && ChatCore && typeof ChatCore.renderBranchSwitcher === 'function') {
+                const switcher = ChatCore.renderBranchSwitcher({
+                    branchIndex: msgMeta.branch_index || 1,
+                    branchCount: msgMeta.branch_count || 1,
+                    siblings: msgMeta.siblings || [],
+                    onSwitch: (targetId) => switchConversationBranch(targetId)
+                });
+                if (switcher) userControls.appendChild(switcher);
+            }
+            bubble.appendChild(userControls);
         }
         
-        row.appendChild(bubble); // Still append bubble to row
+        row.appendChild(bubble);
         ui.chatHistory.appendChild(row);
         
-        // If it's a restore (not animated) we just return the metadata to the caller
         if (animate) scrollToBottom();
         
         return metadataAction;
@@ -1517,7 +1698,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderSessionList(sessions) {
         ui.sessionList.innerHTML = ''; 
         if (!sessions || sessions.length === 0) {
-            ui.sessionList.innerHTML = '<p style="color:#444; font-size:0.7rem; padding:0.5rem; font-style:italic;">No results found.</p>';
+            ui.sessionList.innerHTML = '<p class="empty-sessions-hint">No results found.</p>';
             return;
         }
 
@@ -1641,13 +1822,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // --- Keyboard Shortcuts ---
     window.addEventListener('keydown', (e) => {
-        // Ctrl + K to focus search
+        // Ctrl/Cmd + K opens Global Command Palette (Phase 4.4)
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
             e.preventDefault();
-            if (ui.layout.classList.contains('sidebar-collapsed')) {
-                ui.sidebarToggle.click();
+            if (typeof globalCommandPalette !== 'undefined' && globalCommandPalette) {
+                globalCommandPalette.toggle();
+            } else {
+                if (ui.layout.classList.contains('sidebar-collapsed')) ui.sidebarToggle.click();
+                ui.sessionSearch.focus();
             }
-            ui.sessionSearch.focus();
         }
         
         // Ctrl + B to toggle sidebar
@@ -1681,16 +1864,46 @@ document.addEventListener('DOMContentLoaded', () => {
         historyIndex = -1;
     }
 
+    function setComposerGenerating(generating) {
+        if (!ui.sendBtn) return;
+        const iconSpan = ui.sendBtn.querySelector('.material-symbols-outlined');
+        if (generating) {
+            ui.sendBtn.classList.add('is-stop-mode');
+            ui.sendBtn.disabled = false;
+            ui.sendBtn.title = 'Stop generating (Esc)';
+            ui.sendBtn.setAttribute('aria-label', 'Stop generating');
+            if (iconSpan) iconSpan.textContent = 'stop';
+        } else {
+            ui.sendBtn.classList.remove('is-stop-mode');
+            ui.sendBtn.title = 'Send message';
+            ui.sendBtn.setAttribute('aria-label', 'Send message');
+            if (iconSpan) iconSpan.textContent = 'arrow_upward';
+            ui.sendBtn.disabled = !(ui.userInput && ui.userInput.value.trim()) && attachedFiles.length === 0;
+        }
+    }
+
+    function stopGeneration() {
+        if (!isProcessing) return;
+        isStreamStoppedByUser = true;
+        if (srAnnouncer) srAnnouncer.announce('Generation stopped.');
+        if (activeAbortController) {
+            try { activeAbortController.abort(); } catch (e) {}
+        }
+    }
+
     function autoResizeInput() {
         const input = ui.userInput;
         input.style.height = 'auto'; // Reset height to shrink if needed
-        const newHeight = Math.min(input.scrollHeight, 200); // Max 200px
+        const newHeight = Math.min(input.scrollHeight, 192); // Max ~8 lines
         input.style.height = (newHeight) + 'px';
-        
-        // Toggle send button state
-        ui.sendBtn.disabled = !input.value.trim();
-        
-        // Auto-scroll messages area if the input expands near the bottom
+
+        // Keep button active when streaming so Stop stays clickable
+        if (isProcessing) {
+            ui.sendBtn.disabled = false;
+        } else {
+            ui.sendBtn.disabled = !input.value.trim() && attachedFiles.length === 0;
+        }
+
         if (newHeight > 60) scrollToBottom();
     }
 
@@ -1700,7 +1913,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // 2. Multiline & Send Handling & Terminal History
         ui.userInput.addEventListener('keydown', (e) => {
-            // Enter sends, Shift+Enter adds new line
+            // Enter sends, Shift+Enter adds new line (unless slash/mention menu captured it)
             if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 sendMessage();
@@ -1734,16 +1947,160 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
-            // Escape clears input
+            // Escape stops active streaming first, otherwise clears input
             if (e.key === 'Escape') {
-                ui.userInput.value = '';
-                autoResizeInput();
+                if (isProcessing) {
+                    e.preventDefault();
+                    stopGeneration();
+                } else {
+                    ui.userInput.value = '';
+                    autoResizeInput();
+                }
             }
         });
         
         // Ensure starting state is correct
         ui.sendBtn.disabled = true;
     }
+
+    // Phase 4.2 & 4.3: Hydrate @mentions context + initialize `/` & `@` palettes
+    async function refreshMentionsContext() {
+        try {
+            const resp = await fetchWithAuth('/chatbot/get_mentions_context');
+            if (resp && resp.ok) {
+                const data = await resp.json();
+                mentionsCache = {
+                    targets: Array.isArray(data.targets) ? data.targets : [],
+                    scans: Array.isArray(data.scans) ? data.scans : [],
+                    reports: Array.isArray(data.reports) ? data.reports : []
+                };
+            }
+        } catch (e) { /* offline-safe fallback to allowlist targets */ }
+    }
+    refreshMentionsContext();
+
+    const composerPalettes = (ChatCore && typeof ChatCore.createComposerPalettes === 'function' && ui.userInput)
+        ? ChatCore.createComposerPalettes({
+            inputEl: ui.userInput,
+            slashMenuEl: document.getElementById('slash-command-menu'),
+            mentionMenuEl: document.getElementById('mention-command-menu'),
+            mentionsRowEl: document.getElementById('composer-mentions-row'),
+            getMentionSources: () => {
+                const allowTargets = (ChatCore.getAllowlist ? ChatCore.getAllowlist() : []).map(h => ({ type: 'target', id: h, label: h }));
+                const seen = new Set();
+                const mergedTargets = [...allowTargets, ...(mentionsCache.targets || [])].filter(t => {
+                    if (!t || !t.id || seen.has(t.id)) return false;
+                    seen.add(t.id);
+                    return true;
+                });
+                return {
+                    targets: mergedTargets,
+                    scans: mentionsCache.scans || [],
+                    reports: mentionsCache.reports || []
+                };
+            },
+            onOpenTool: (toolId) => {
+                if (quickLaunchController) quickLaunchController.open(toolId);
+            },
+            onInputChange: autoResizeInput
+        })
+        : null;
+
+    const composerSlashBtn = document.getElementById('composer-slash-btn');
+    if (composerSlashBtn && composerPalettes) {
+        composerSlashBtn.addEventListener('click', () => composerPalettes.triggerSlash());
+    }
+
+    // Phase 4.4: Global Command Palette (Ctrl/Cmd+K)
+    const globalCommandPalette = (ChatCore && typeof ChatCore.createGlobalCommandPalette === 'function')
+        ? ChatCore.createGlobalCommandPalette({
+            backdropEl: document.getElementById('global-command-palette'),
+            onClose: () => { if (ui.userInput) ui.userInput.focus(); },
+            getCommands: () => {
+                const cmds = [
+                    { group: 'Actions', id: 'new-chat', label: 'New Chat', desc: 'Start a fresh security analysis session', icon: 'add_comment', badge: 'Ctrl+M', run: () => ui.newChatBtn?.click() },
+                    { group: 'Actions', id: 'toggle-theme', label: 'Toggle Theme (Dark / Light)', desc: 'Switch interface appearance', icon: 'contrast', run: () => typeof window.toggleTheme === 'function' && window.toggleTheme() },
+                    {
+                        group: 'Actions',
+                        id: 'toggle-incognito',
+                        label: (ui.settingIncognito && ui.settingIncognito.checked) ? 'Disable Incognito Mode' : 'Enable Incognito Mode',
+                        desc: 'Do not persist messages or semantic memory',
+                        icon: 'visibility_off',
+                        run: () => { if (ui.settingIncognito) ui.settingIncognito.checked = !ui.settingIncognito.checked; }
+                    },
+                    {
+                        group: 'Actions',
+                        id: 'toggle-redaction',
+                        label: (ChatCore && ChatCore.isRedactionEnabled && ChatCore.isRedactionEnabled()) ? 'Disable Redaction / Demo Mode' : 'Enable Redaction / Demo Mode',
+                        desc: 'Blur sensitive IPs, domains, emails & tokens in chat',
+                        icon: 'blur_on',
+                        run: () => applyRedactionToggle(!(ChatCore && ChatCore.isRedactionEnabled && ChatCore.isRedactionEnabled()))
+                    },
+                    { group: 'Actions', id: 'export-pdf', label: 'Export PDF / Printable Report', desc: 'Download formatted session findings report', icon: 'picture_as_pdf', run: () => exportSessionPdf() },
+                    { group: 'Actions', id: 'share-session', label: 'Create Shareable Read-Only Link', desc: 'Generate a 24h read-only session URL', icon: 'share', run: () => shareCurrentSession() },
+                    { group: 'Actions', id: 'view-topology', label: 'Open Network Topology Graph', desc: 'Inspect discovered assets & links', icon: 'hub', run: () => ui.btnViewTopology?.click() }
+                ];
+
+                document.querySelectorAll('#model-dropdown-compact .model-opt').forEach(opt => {
+                    const val = opt.getAttribute('data-value');
+                    const lbl = (opt.textContent || '').trim();
+                    cmds.push({
+                        group: 'Switch Model',
+                        id: 'model-' + val,
+                        label: 'Use ' + lbl,
+                        desc: 'Switch active reasoning model',
+                        icon: 'memory',
+                        badge: (ui.hiddenModelInput && ui.hiddenModelInput.value === val) ? 'Active' : '',
+                        run: () => opt.click()
+                    });
+                });
+
+                if (ChatCore.SLASH_COMMANDS) {
+                    ChatCore.SLASH_COMMANDS.filter(c => c.kind === 'tool').forEach(c => {
+                        cmds.push({
+                            group: 'Run Scanner',
+                            id: 'scan-' + c.toolId,
+                            label: 'Run ' + c.label.slice(1).toUpperCase() + ' Scan',
+                            desc: c.desc,
+                            icon: c.icon,
+                            badge: c.badge,
+                            run: () => { if (quickLaunchController) quickLaunchController.open(c.toolId); }
+                        });
+                    });
+                }
+
+                (allSessions || []).slice(0, 8).forEach(s => {
+                    cmds.push({
+                        group: 'Recent Chats',
+                        id: 'sess-' + s.session_id,
+                        label: s.title || 'Untitled Analysis',
+                        desc: (s.report_type || 'General') + ' session',
+                        icon: 'forum',
+                        run: () => switchSession(s.session_id)
+                    });
+                });
+
+                (mentionsCache.scans || []).slice(0, 6).forEach(sc => {
+                    cmds.push({
+                        group: 'Jump to Scan',
+                        id: 'mention-scan-' + sc.id,
+                        label: sc.label,
+                        desc: 'Reference this scan in composer context',
+                        icon: 'radar',
+                        run: () => {
+                            if (ui.userInput) {
+                                ui.userInput.value = 'Summarize findings from ' + sc.label;
+                                autoResizeInput();
+                                ui.userInput.focus();
+                            }
+                        }
+                    });
+                });
+
+                return cmds;
+            }
+        })
+        : null;
 
     async function submitFeedback(sessId, isHelpful) {
         try {
@@ -1758,15 +2115,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function updateContextStatus(hasFile, title = null) {
-        const isLight = document.body.classList.contains('light-mode');
         if (hasFile) {
             ui.statusText.textContent = title ? `Active: ${title}` : `Active: KB + Report`;
-            ui.statusText.style.color = "#10b981";
-            ui.statusDot.style.background = "#10b981";
+            ui.statusText.classList.add('is-context-active');
+            ui.statusText.classList.remove('is-context-idle');
+            ui.statusDot.classList.add('is-online');
         } else {
             ui.statusText.textContent = "SYSTEM ONLINE";
-            ui.statusText.style.color = isLight ? "#64748b" : "#9ca3af";
-            ui.statusDot.style.background = "#10b981"; 
+            ui.statusText.classList.remove('is-context-active');
+            ui.statusText.classList.add('is-context-idle');
+            ui.statusDot.classList.add('is-online');
         }
     }
 
@@ -1847,38 +2205,57 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function restoreSession() {
         try {
+            lastUserMsgId = null;
+            lastUserRow = null;
+            if (lazyHistoryHandle && typeof lazyHistoryHandle.destroy === 'function') {
+                lazyHistoryHandle.destroy();
+                lazyHistoryHandle = null;
+            }
             const response = await fetchWithAuth('/chatbot/get_history');
             const data = await response.json();
             if (data.chat_history && data.chat_history.length > 0) {
                 ui.welcomeState.style.display = 'none';
                 ui.chatHistory.innerHTML = ''; 
-                
-                // We do NOT use activeScans anymore; we rely on Action ID correlation
-                for (let i = 0; i < data.chat_history.length; i++) {
-                    const msg = data.chat_history[i];
+
+                const pendingActions = [];
+                const renderItem = (msg, idx, isLastMessage) => {
                     try {
                         const role = msg.role === 'assistant' ? 'ai' : msg.role;
-                        
                         let attachments = [];
                         if (msg.attachments && typeof msg.attachments === 'string' && msg.attachments.trim() !== "" && msg.attachments !== "null") {
                             try {
                                 attachments = JSON.parse(msg.attachments);
                             } catch(e) { console.error("History attachment parse error:", e, msg.attachments); }
                         }
-
-                        // Use addMessage for everything. addMessage will handle text/attachments and return metadata Action
-                        let metadataAction = addMessage(role, msg.content, false, attachments);
-
-                        // If the message had an action, restore its state
+                        const metadataAction = addMessage(role, msg.content, false, attachments, msg.parts || null, isLastMessage, msg);
                         if (metadataAction && metadataAction.tool) {
-                            const isLastMessage = (i === data.chat_history.length - 1);
-                            await handleAction(metadataAction, true, null, false, isLastMessage);
+                            pendingActions.push({ metadataAction, isLastMessage });
                         }
+                        return ui.chatHistory.lastElementChild;
                     } catch (loopErr) {
                         console.error("Error restoring history item:", loopErr, msg);
+                        return null;
                     }
+                };
+
+                if (ChatCore && typeof ChatCore.mountLazyHistory === 'function') {
+                    lazyHistoryHandle = ChatCore.mountLazyHistory({
+                        scrollEl: ui.messagesContainer,
+                        historyEl: ui.chatHistory,
+                        messages: data.chat_history,
+                        initialWindow: 24,
+                        batchSize: 24,
+                        renderMessage: renderItem
+                    });
+                } else {
+                    data.chat_history.forEach((msg, i) => renderItem(msg, i, i === data.chat_history.length - 1));
                 }
-                scrollToBottom();
+
+                for (const item of pendingActions) {
+                    await handleAction(item.metadataAction, true, null, false, item.isLastMessage);
+                }
+
+                scrollToBottom(true);
                 if (data.session_metadata && data.session_metadata.report_type) {
                     switchView('config');
                     ui.selectedFilename.textContent = data.session_metadata.title || "Active Session";
@@ -1898,6 +2275,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function clearView() {
+        lastUserMsgId = null;
+        lastUserRow = null;
+        if (lazyHistoryHandle && typeof lazyHistoryHandle.destroy === 'function') {
+            lazyHistoryHandle.destroy();
+            lazyHistoryHandle = null;
+        }
         currentSessionId = null;
         ui.chatHistory.innerHTML = '';
         ui.welcomeState.style.display = 'block';
@@ -2190,8 +2573,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (stateIconEl) stateIconEl.textContent = 'event_available';
                 
                 const successMsg = document.createElement('p');
-                successMsg.className = 'ac-prompt-text';
-                successMsg.style.cssText = 'color: #818cf8; margin-top: 10px; font-weight: 500; font-family: var(--font-code); font-size: 0.75rem;';
+                successMsg.className = 'ac-prompt-text scan-sync-success';
                 successMsg.textContent = `SUCCESS: Mission orchestrated for ${result.next_run || 'future'}.`;
                 row.querySelector('.ac-params')?.appendChild(successMsg) || row.querySelector('.action-card')?.appendChild(successMsg);
                 
@@ -2231,8 +2613,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (stateBadge) stateBadge.querySelector('span:last-child').textContent = 'OFFLINE';
             
             const errorDiv = document.createElement('p');
-            errorDiv.className = 'ac-prompt-text';
-            errorDiv.style.cssText = 'color: #fb7185; margin-top: 10px; font-weight: 500; font-family: var(--font-code); font-size: 0.75rem;';
+            errorDiv.className = 'ac-prompt-text scan-sync-error';
             errorDiv.textContent = `CRITICAL_ERROR: ${e.message}`;
             row.querySelector('.ac-params')?.appendChild(errorDiv) || row.querySelector('.action-card')?.appendChild(errorDiv);
         }
@@ -2274,7 +2655,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         progressText.textContent = `${percent}%`;
                         
                         if (percent === "100") {
-                            progressText.style.color = "#10b981";
+                            progressText.classList.add('stream-progress-done');
                         }
                     }
                     isProgress = true;
@@ -2308,8 +2689,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             
             const timeSpan = document.createElement('span');
-            timeSpan.className = 'term-time';
-            timeSpan.style.color = '#52525b';
+            timeSpan.className = 'term-time log-timestamp';
             timeSpan.textContent = new Date().toLocaleTimeString([], { hour12: false });
             
             const textSpan = document.createElement('span');
@@ -2448,8 +2828,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 hideTypingIndicator();
                 
-                // Directly render the System Core's generated summary
-                addMessage('system', "SYSTEM_NOTIFICATION: Scan Complete. Report successfully synchronized. Summary: " + result.summary, false);
+                // Directly render the System Core's generated summary + structured findings/diff if present
+                const reportParts = (Array.isArray(result.findings) && result.findings.length > 0)
+                    ? { findings: result.findings, scan_diff: result.scan_diff || null }
+                    : null;
+                addMessage('system', "SYSTEM_NOTIFICATION: Scan Complete. Report successfully synchronized. Summary: " + result.summary, false, [], reportParts, true);
             }
         } catch (e) {
             console.error("Auto-analysis failed:", e);
@@ -2459,27 +2842,50 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // --- 10. STREAMING MESSAGE LOGIC (WITH VISUAL SMOOTHING) ---
-    async function sendMessage() {
-        const text = ui.userInput.value.trim();
+    async function sendMessage(overrideText = null, branchOpts = null) {
+        const text = (typeof overrideText === 'string' ? overrideText : ui.userInput.value).trim();
         if (!text || isProcessing) return;
+        const isBranchedRegen = !!(branchOpts && branchOpts.branchMode === 'regen');
+        const isBranchedEdit = !!(branchOpts && branchOpts.branchMode === 'edit');
+        const branchParentId = (branchOpts && branchOpts.parentMessageId !== undefined) ? branchOpts.parentMessageId : null;
+        const branchMode = (branchOpts && branchOpts.branchMode) ? branchOpts.branchMode : null;
         
         const verbosity = ui.settingVerbosity.value;
         const isIncognito = ui.settingIncognito.checked;
         const typeSpeed = parseInt(ui.settingSpeed.value);
         const llmMode = ui.hiddenModelInput.value || 'local';
 
-        ui.userInput.value = '';
-        ui.userInput.style.height = 'auto'; // Reset height
-        ui.sendBtn.disabled = true; // Disable until new input
+        const contextRefs = (composerPalettes && typeof composerPalettes.getContextRefs === 'function')
+            ? composerPalettes.getContextRefs()
+            : [];
+        const messageAttachments = isBranchedRegen ? [] : [...attachedFiles];
+
+        if (typeof overrideText !== 'string') {
+            ui.userInput.value = '';
+            ui.userInput.style.height = 'auto'; // Reset height
+        }
+        if (composerPalettes) {
+            composerPalettes.closeAll();
+            composerPalettes.clearMentions();
+        }
         pushToHistory(text); // [NEW] Add to terminal history
 
-        // Capture a snapshot of current attachments before clearing
-        const messageAttachments = [...attachedFiles];
-
-        addMessage('user', text, true, messageAttachments); 
-        clearAttachments(); // Instant clear as requested
+        if (isBranchedEdit && branchOpts.editedRow && branchOpts.editedRow.parentNode === ui.chatHistory) {
+            while (branchOpts.editedRow.nextSibling) {
+                branchOpts.editedRow.nextSibling.remove();
+            }
+            branchOpts.editedRow.remove();
+        }
+        if (!isBranchedRegen) {
+            addMessage('user', text, true, messageAttachments);
+            clearAttachments(); // Instant clear as requested
+        }
 
         isProcessing = true;
+        isStreamStoppedByUser = false;
+        if (srAnnouncer) srAnnouncer.reset();
+        activeAbortController = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        setComposerGenerating(true);
 
         // Auto-collapse the sidebar to maximize chat area when conversation starts
         if (!ui.layout.classList.contains('sidebar-collapsed')) {
@@ -2487,41 +2893,117 @@ document.addEventListener('DOMContentLoaded', () => {
             ui.sidebarToggle.querySelector('span').textContent = 'chevron_right';
         }
         
-        showTypingIndicator();
-
         let aiRow = null;
+        let aiBubble = null;
+        let pipelineCtrl = null;
         let contentDiv = null;
         let fullMarkdownText = "";
-        let displayedText = "";
-        let isStreamActive = true;
         let metadataAction = null;
+        let streamedFollowups = [];
+        let streamedFindings = [];
+        let streamedDiff = null;
+        let incRenderer = null;
+
+        const createPendingAiRow = () => {
+            if (aiRow) return;
+            ui.chatHistory.querySelectorAll('.msg-row.is-latest').forEach(prev => prev.classList.remove('is-latest'));
+            aiRow = document.createElement('div');
+            aiRow.className = 'msg-row ai unbounded is-latest';
+            aiBubble = document.createElement('div');
+            aiBubble.className = 'msg-bubble';
+
+            const activeModelMode = ui.hiddenModelInput ? ui.hiddenModelInput.value : '';
+            const identity = (ChatCore && typeof ChatCore.createAiIdentity === 'function')
+                ? ChatCore.createAiIdentity(activeModelMode)
+                : (() => {
+                    const fallback = document.createElement('div');
+                    fallback.className = 'msg-identity ai-identity';
+                    fallback.textContent = 'NetShield AI';
+                    return fallback;
+                })();
+            aiBubble.appendChild(identity);
+
+            if (ChatCore && typeof ChatCore.createPipelinePill === 'function') {
+                pipelineCtrl = ChatCore.createPipelinePill('Thinking…');
+                aiBubble.appendChild(pipelineCtrl.el);
+            }
+
+            contentDiv = document.createElement('div');
+            contentDiv.className = 'markdown-content';
+            aiBubble.appendChild(contentDiv);
+
+            const actions = document.createElement('div');
+            actions.className = 'msg-actions';
+            aiBubble.appendChild(actions);
+            aiRow.appendChild(aiBubble);
+            ui.chatHistory.appendChild(aiRow);
+            scrollToBottom(true);
+
+            wireAiActions(actions, {
+                getMarkdown: () => fullMarkdownText,
+                getPromptText: () => text,
+                getParentMessageId: () => lastUserMsgId,
+                branchMeta: null
+            });
+
+            if (ChatCore && typeof ChatCore.createIncrementalMarkdownRenderer === 'function') {
+                incRenderer = ChatCore.createIncrementalMarkdownRenderer({
+                    contentEl: contentDiv,
+                    parseBlock: (blockText) => {
+                        const rawHtml = (typeof marked !== 'undefined') ? marked.parse(blockText) : ChatCore.escapeHtml(blockText);
+                        return ChatCore.sanitizeHtml(rawHtml);
+                    },
+                    parseFull: (allText) => parseContentWithActions(allText).html,
+                    onFlush: () => scrollToBottom(false)
+                });
+            }
+        };
+
+        // Mount pending AI row immediately with neutral shimmer + 0.0s timer
+        createPendingAiRow();
 
         try {
             let response;
-            if (attachedFiles.length > 0) {
+            const signalOpt = activeAbortController ? { signal: activeAbortController.signal } : {};
+            if (messageAttachments.length > 0) {
                 const formData = new FormData();
                 formData.append('message', text);
                 formData.append('verbosity', verbosity);
                 formData.append('is_incognito', isIncognito);
                 formData.append('llm_mode', llmMode);
+                if (contextRefs.length > 0) {
+                    formData.append('context_refs', JSON.stringify(contextRefs));
+                }
+                if (branchParentId !== null) {
+                    formData.append('parent_message_id', String(branchParentId));
+                }
+                if (branchMode) {
+                    formData.append('branch_mode', branchMode);
+                }
                 
-                attachedFiles.forEach(a => {
+                messageAttachments.forEach(a => {
                     formData.append('files', a.file);
                 });
 
                 response = await fetchWithAuth('/chatbot/chat_stream', {
                     method: 'POST',
-                    body: formData
+                    body: formData,
+                    ...signalOpt
                 });
             } else {
+                const payload = { 
+                    message: text,
+                    verbosity: verbosity,
+                    is_incognito: isIncognito,
+                    llm_mode: llmMode,
+                    context_refs: contextRefs
+                };
+                if (branchParentId !== null) payload.parent_message_id = branchParentId;
+                if (branchMode) payload.branch_mode = branchMode;
                 response = await fetchWithAuth('/chatbot/chat_stream', {
                     method: 'POST',
-                    body: JSON.stringify({ 
-                        message: text,
-                        verbosity: verbosity,
-                        is_incognito: isIncognito,
-                        llm_mode: llmMode
-                    })
+                    body: JSON.stringify(payload),
+                    ...signalOpt
                 });
             }
 
@@ -2542,139 +3024,143 @@ document.addEventListener('DOMContentLoaded', () => {
                 currentSessionId = newSessionId;
             }
 
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
+            let pillFadedOut = false;
 
-            const networkLoop = async () => {
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    const chunk = decoder.decode(value, { stream: true });
-                    
-                    if (chunk.includes("__METADATA_ACTION__:")) {
-                        const parts = chunk.split("__METADATA_ACTION__:");
-                        fullMarkdownText += parts[0];
-                        try {
-                            metadataAction = JSON.parse(parts[1]);
-                        } catch(e) { console.error("Metadata parse error:", e); }
-                    } else {
-                        fullMarkdownText += chunk;
-                    }
-                    
-                    if (!aiRow && fullMarkdownText.trim().length > 0) {
-                        hideTypingIndicator();
-                        aiRow = document.createElement('div');
-                        aiRow.className = 'msg-row ai';
-                        const aiBubble = document.createElement('div');
-                        aiBubble.className = 'msg-bubble';
-                        
-                        // [NEW] Persist NETSHIELD AI identity with bottom border during stream
-                        const identity = document.createElement('div');
-                        identity.className = 'msg-identity ai-identity';
-                        identity.innerHTML = `<span class="material-symbols-outlined" style="font-size:16px">bolt</span> <span>NETSHIELD AI</span>`;
-                        aiBubble.appendChild(identity);
-
-                        contentDiv = document.createElement('div');
-                        contentDiv.className = 'markdown-content';
-                        
-                        // [FIX] Apply identical styling to streaming content as in addMessage
-                        const BUBBLE_FONT = "'Geist', sans-serif";
-                        contentDiv.style.setProperty('font-family', BUBBLE_FONT, 'important');
-                        contentDiv.style.setProperty('font-size', '0.935rem', 'important');
-                        contentDiv.style.setProperty('line-height', '1.65', 'important');
-                        contentDiv.style.setProperty('letter-spacing', '0', 'important');
-
-                        aiBubble.appendChild(contentDiv);
-                        
-                        const actions = document.createElement('div');
-                        actions.className = 'msg-actions';
-                        actions.innerHTML = `
-                            <button class="action-btn copy-btn" title="Copy response"><span class="material-symbols-outlined" style="font-size:14px">content_copy</span></button>
-                            <button class="action-btn regen-btn" title="Regenerate"><span class="material-symbols-outlined" style="font-size:14px">refresh</span></button>
-                            <button class="action-btn feedback-btn up" title="Helpful"><span class="material-symbols-outlined" style="font-size:14px">thumb_up</span></button>
-                            <button class="action-btn feedback-btn down" title="Not helpful"><span class="material-symbols-outlined" style="font-size:14px">thumb_down</span></button>
-                        `;
-                        aiBubble.appendChild(actions);
-
-                        aiRow.appendChild(aiBubble);
-                        ui.chatHistory.appendChild(aiRow);
-
-                        actions.querySelector('.copy-btn').onclick = () => {
-                            navigator.clipboard.writeText(fullMarkdownText);
-                            const icon = actions.querySelector('.copy-btn span');
-                            icon.textContent = 'check';
-                            setTimeout(() => icon.textContent = 'content_copy', 2000);
+            try {
+                await ChatCore.parseStream(response, {
+                    onStage: (evt) => {
+                        if (pipelineCtrl) {
+                            pipelineCtrl.setStage(evt.label || evt.stage || 'Processing…');
+                        }
+                    },
+                    onToolStart: (evt) => {
+                        if (pipelineCtrl && evt && evt.tool) {
+                            pipelineCtrl.setStage('Executing `' + evt.tool + '`…');
+                        }
+                        metadataAction = {
+                            tool: evt.tool,
+                            parameters: evt.args || evt.parameters || {},
+                            monitor_mode: evt.monitor_mode || 'terminal',
+                            action_id: evt.action_id || evt.call_id
                         };
-                        actions.querySelector('.regen-btn').onclick = () => {
-                            ui.userInput.value = text;
-                            sendMessage();
-                        };
-
-                        actions.querySelectorAll('.feedback-btn').forEach(btn => {
-                            btn.onclick = () => {
-                                const isUp = btn.classList.contains('up');
-                                btn.style.color = isUp ? '#10b981' : '#ef4444';
-                                btn.parentElement.style.opacity = '1';
-                                submitFeedback(currentSessionId, isUp);
-                            };
-                        });
+                    },
+                    onToken: (tokenText) => {
+                        fullMarkdownText += tokenText;
+                        if (srAnnouncer) srAnnouncer.pushToken(tokenText);
+                        if (!pillFadedOut && pipelineCtrl && fullMarkdownText.trim().length > 0) {
+                            pillFadedOut = true;
+                            pipelineCtrl.fadeOut();
+                        }
+                        if (incRenderer) {
+                            incRenderer.pushToken(tokenText);
+                        } else if (contentDiv) {
+                            contentDiv.innerHTML = parseContent(fullMarkdownText);
+                            scrollToBottom(false);
+                        }
+                    },
+                    onFollowups: (items) => {
+                        if (Array.isArray(items)) {
+                            streamedFollowups = items;
+                        }
+                    },
+                    onToolResult: (evt) => {
+                        if (evt && Array.isArray(evt.findings)) {
+                            streamedFindings = evt.findings;
+                        }
+                        if (evt && evt.scan_diff) {
+                            streamedDiff = evt.scan_diff;
+                        }
+                    },
+                    onError: (evt) => {
+                        console.error("SSE Stream error event:", evt);
+                    },
+                    onDone: (evt) => {
+                        if (pipelineCtrl) pipelineCtrl.fadeOut();
+                        if (srAnnouncer) srAnnouncer.flush('Response complete.');
+                        if (evt && evt.user_message_id) {
+                            lastUserMsgId = evt.user_message_id;
+                            if (lastUserRow) lastUserRow.dataset.msgId = String(evt.user_message_id);
+                        }
+                        if (aiBubble && evt && evt.used_mode && ChatCore && typeof ChatCore.formatModelLabel === 'function') {
+                            const chip = aiBubble.querySelector('.ai-model-chip');
+                            if (chip) chip.textContent = ChatCore.formatModelLabel(evt.used_mode);
+                        }
                     }
+                });
+            } catch (streamErr) {
+                if (!(streamErr && streamErr.name === 'AbortError') && !isStreamStoppedByUser) {
+                    console.error("SSE network loop error:", streamErr);
                 }
-                isStreamActive = false;
+            }
 
-                // Check if metadata was hidden in full text
-                if (fullMarkdownText.includes("__METADATA_ACTION__:")) {
-                    const parts = fullMarkdownText.split("__METADATA_ACTION__:");
-                    fullMarkdownText = parts[0];
-                    try { metadataAction = JSON.parse(parts[1]); } catch(e) {}
-                }
-            };
+            // Final single full sanitized render on completion or user stop
+            if (pipelineCtrl) pipelineCtrl.destroy();
+            activeAbortController = null;
+            isProcessing = false;
+            setComposerGenerating(false);
+            ui.userInput.focus();
 
-            networkLoop();
-
-            const renderLoop = () => {
-                if (displayedText.length < fullMarkdownText.length) {
-                    const lag = fullMarkdownText.length - displayedText.length;
-                    const step = lag > 50 ? 8 : (lag > 20 ? 4 : 2); 
-                    displayedText = fullMarkdownText.substring(0, displayedText.length + step);
-                    
-                    if (contentDiv) {
-                        contentDiv.innerHTML = parseContent(displayedText);
-                        scrollToBottom();
-                    }
-                }
-
-                if (isStreamActive || displayedText.length < fullMarkdownText.length) {
-                    setTimeout(renderLoop, typeSpeed);
+            if (contentDiv) {
+                if (aiRow) aiRow.dataset.rawMarkdown = fullMarkdownText;
+                if (incRenderer) {
+                    incRenderer.finish(fullMarkdownText);
                 } else {
-                    // Stream finished
-                    hideTypingIndicator();
-                    isProcessing = false;
-                    ui.userInput.focus();
-
-                    if (contentDiv) {
-                        contentDiv.innerHTML = parseContent(fullMarkdownText);
-                        if (!isIncognito) loadSessionList(); 
-                    }
-                    
-                    if (metadataAction) {
-                        handleAction(metadataAction);
-                    }
+                    contentDiv.innerHTML = parseContentWithActions(fullMarkdownText).html;
                 }
-            };
+                if (entityPopover) {
+                    entityPopover.bindRoot(contentDiv);
+                }
+                const finalMeta = parseContentWithActions(fullMarkdownText);
+                if (isStreamStoppedByUser && aiBubble && !aiBubble.querySelector('.msg-stopped-badge')) {
+                    const stoppedBadge = document.createElement('div');
+                    stoppedBadge.className = 'msg-stopped-badge';
+                    stoppedBadge.textContent = 'Stopped';
+                    contentDiv.after(stoppedBadge);
+                }
+                if (streamedFindings.length > 0) {
+                    const actionsEl = aiBubble.querySelector('.msg-actions');
+                    mountBubbleFindings(aiBubble, streamedFindings, streamedDiff, metadataAction ? metadataAction.parameters : null, actionsEl);
+                }
+                const pillItems = (streamedFollowups && streamedFollowups.length > 0)
+                    ? streamedFollowups
+                    : finalMeta.actions;
+                mountFollowupPills(aiBubble, pillItems, true);
+                if (!isIncognito) loadSessionList();
+                scrollToBottom(false);
+            }
 
-            renderLoop();
+            if (metadataAction && !isStreamStoppedByUser) {
+                handleAction(metadataAction);
+            }
+            if (branchMode && !isIncognito && !isStreamStoppedByUser && !metadataAction) {
+                await restoreSession();
+            }
 
         } catch (err) {
-            hideTypingIndicator();
+            if (pipelineCtrl) pipelineCtrl.destroy();
+            if (incRenderer) incRenderer.cancel();
+            activeAbortController = null;
             isProcessing = false;
+            setComposerGenerating(false);
             ui.userInput.focus();
+
+            if ((err && err.name === 'AbortError') || isStreamStoppedByUser) {
+                if (aiBubble && !aiBubble.querySelector('.msg-stopped-badge')) {
+                    const stoppedBadge = document.createElement('div');
+                    stoppedBadge.className = 'msg-stopped-badge';
+                    stoppedBadge.textContent = 'Stopped';
+                    aiBubble.appendChild(stoppedBadge);
+                }
+                return;
+            }
 
             const errorStr = String(err).toLowerCase();
             if (errorStr.includes("429") || errorStr.includes("quota") || errorStr.includes("limit")) {
-                addMessage('assistant', `⚠️ **API Rate Limit Reached.** Gemini is cooling down. Please wait 30-60 seconds before retrying your request. (Error: 429 Quota Exceeded)`, false);
+                if (contentDiv) contentDiv.innerHTML = parseContent(`⚠️ **API Rate Limit Reached.** Gemini is cooling down. Please wait 30-60 seconds before retrying your request. (Error: 429 Quota Exceeded)`);
+                else addMessage('assistant', `⚠️ **API Rate Limit Reached.** Gemini is cooling down. Please wait 30-60 seconds before retrying your request. (Error: 429 Quota Exceeded)`, false);
             } else {
-                if(!aiRow) addMessage('ai', `_Error: ${err.message}_`);
+                if (contentDiv && !fullMarkdownText) contentDiv.innerHTML = parseContent(`_Error: ${err.message}_`);
+                else if (!aiRow) addMessage('ai', `_Error: ${err.message}_`);
             }
         }
     }
@@ -2692,74 +3178,86 @@ document.addEventListener('DOMContentLoaded', () => {
         renderSuggestions();
     });
 
-    ui.sendBtn.addEventListener('click', sendMessage);
-    // ui.userInput.addEventListener('keydown', ...) was moved to the Smart Input Logic section to support Shift+Enter
+    ui.sendBtn.addEventListener('click', () => {
+        if (isProcessing) stopGeneration();
+        else sendMessage();
+    });
+    // ui.userInput.addEventListener('keydown', ...) is handled by Smart Input + Composer Palettes
     
-    const suggestionPool = [
-        { title: "Vulnerability Analysis", desc: "Analyze the severity and impact of a Time-Based Blind SQL Injection." },
-        { title: "Remediation", desc: "Provide a secure coding strategy to patch DOM-based XSS vulnerabilities." },
-        { title: "Network Audit", desc: "What are the security implications of exposing RDP (Port 3389) to the public internet?" },
-        { title: "Compliance", desc: "Map our current password hashing strategy (bcrypt) against NIST 800-63B guidelines." },
-        { title: "Incident Response", desc: "Draft an initial response playbook for a suspected ransomware outbreak." },
-        { title: "Architecture Review", desc: "Evaluate the security trade-offs between JWT and stateful session cookies." },
-        { title: "Threat Hunting", desc: "Write a Splunk query to detect lateral movement using Pass-the-Hash." },
-        { title: "Cloud Security", desc: "Identify common misconfigurations in AWS S3 bucket policies." },
-        { title: "Malware Analysis", desc: "Explain the purpose of process hollowing in evasive malware." },
-        { title: "Cryptography", desc: "Why is AES-GCM preferred over AES-CBC for securing web traffic?" },
-        { title: "Web Application", desc: "Explain how Server-Side Request Forgery (SSRF) can be used to pivot into an internal network." },
-        { title: "API Security", desc: "How do I implement rate limiting and thwart BOLA (Broken Object Level Authorization) attacks?" },
-        { title: "Zero Trust", desc: "What are the core principles of a Zero Trust Architecture?" },
-        { title: "DevSecOps", desc: "How can I integrate Semgrep smoothly into a GitHub Actions CI/CD pipeline?" },
-        { title: "Active Directory", desc: "Describe the mechanics of a Kerberoasting attack and how to mitigate it." }
-    ];
-
-    function renderSuggestions() {
+    function _paintStarterCards(starters) {
         if (!ui.suggestionGrid) return;
         ui.suggestionGrid.innerHTML = '';
-        
-        const iconMap = {
-            "Vulnerability Analysis": "troubleshoot",
-            "Remediation": "healing",
-            "Network Audit": "settings_ethernet",
-            "Compliance": "gavel",
-            "Incident Response": "notifications_active",
-            "Architecture Review": "layers",
-            "Threat Hunting": "radar",
-            "Cloud Security": "cloud",
-            "Malware Analysis": "coronavirus",
-            "Cryptography": "key",
-            "Web Application": "language",
-            "API Security": "api",
-            "Zero Trust": "admin_panel_settings",
-            "DevSecOps": "terminal",
-            "Active Directory": "groups"
-        };
-        
-        // Shuffle the pool and pick the first 4
-        const shuffled = [...suggestionPool].sort(() => 0.5 - Math.random());
-        const selected = shuffled.slice(0, 4);
-        
-        selected.forEach(s => {
-            const card = document.createElement('div');
+
+        starters.forEach(s => {
+            const card = document.createElement('button');
+            card.type = 'button';
             card.className = 'suggestion-card';
-            
-            const iconName = iconMap[s.title] || "security";
-            
-            card.innerHTML = `
-                <div class="suggestion-header-row">
-                    <span class="material-symbols-outlined suggestion-icon">${iconName}</span>
-                    <h5>${s.title}</h5>
-                </div>
-                <p>${s.desc}</p>
-            `;
-            
-            card.onclick = () => { 
-                ui.userInput.value = s.desc; 
-                ui.userInput.focus(); 
-                if (typeof autoResizeInput === 'function') autoResizeInput();
+            card.style.textAlign = 'left';
+
+            const hdr = document.createElement('div');
+            hdr.className = 'suggestion-header-row';
+            const ico = document.createElement('span');
+            ico.className = 'material-symbols-outlined suggestion-icon';
+            ico.setAttribute('aria-hidden', 'true');
+            ico.textContent = s.icon || 'security';
+            const h5 = document.createElement('h5');
+            h5.textContent = s.title;
+            hdr.appendChild(ico);
+            hdr.appendChild(h5);
+
+            if (s.badge) {
+                const liveBadge = document.createElement('span');
+                liveBadge.className = 'suggestion-live-badge';
+                liveBadge.textContent = s.badge;
+                hdr.appendChild(liveBadge);
+            }
+
+            const p = document.createElement('p');
+            p.textContent = s.desc;
+
+            card.appendChild(hdr);
+            card.appendChild(p);
+
+            card.onclick = () => {
+                if (s.action === 'quicklaunch' && s.toolId && quickLaunchController) {
+                    quickLaunchController.open(s.toolId);
+                } else {
+                    ui.userInput.value = s.prompt || s.desc;
+                    ui.userInput.focus();
+                    if (typeof autoResizeInput === 'function') autoResizeInput();
+                    if (s.prompt) sendMessage();
+                }
             };
             ui.suggestionGrid.appendChild(card);
         });
+    }
+
+    async function renderSuggestions() {
+        if (!ui.suggestionGrid) return;
+        const fallback = (ChatCore && Array.isArray(ChatCore.FALLBACK_STARTERS))
+            ? ChatCore.FALLBACK_STARTERS
+            : [
+                { title: 'Scan a target', desc: 'Run an Nmap discovery or ZAP audit on an IP, domain, or URL.', icon: 'radar', action: 'quicklaunch', toolId: 'nmap' },
+                { title: 'Analyze latest report', desc: 'Summarize my latest vulnerability report and prioritize critical fixes.', icon: 'troubleshoot', action: 'prefill' },
+                { title: 'Check CVE / CWE', desc: 'Explain CVE-2024-3094 impact, affected versions, and remediation steps.', icon: 'shield', action: 'prefill' },
+                { title: 'Schedule recurring audit', desc: 'Schedule a weekly automated vulnerability scan on a target.', icon: 'schedule', action: 'prefill' }
+            ];
+
+        // Paint fast fallback first, then upgrade with live platform telemetry
+        _paintStarterCards(fallback);
+        try {
+            const resp = await fetchWithAuth('/chatbot/get_welcome_context');
+            if (resp && resp.ok) {
+                const data = await resp.json();
+                if (Array.isArray(data.starters) && data.starters.length > 0) {
+                    const combined = data.starters.slice(0, 4);
+                    for (let i = 0; combined.length < 4 && i < fallback.length; i++) {
+                        combined.push(fallback[i]);
+                    }
+                    _paintStarterCards(combined);
+                }
+            }
+        } catch (e) { /* keep fallback silently */ }
     }
 
     renderSuggestions();
@@ -2838,6 +3336,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!ui.attachmentPreview) return;
         const item = document.createElement('div');
         item.className = 'attachment-item';
+        item.id = `attach-${attachment.id}`;
         item.setAttribute('data-id', attachment.id);
         
         let content = '';
@@ -2847,18 +3346,17 @@ document.addEventListener('DOMContentLoaded', () => {
             const icon = attachment.type === 'pcap' ? 'settings_input_component' : 'description';
             content = `
                 <span class="material-symbols-outlined" style="font-size: 1.5rem;">${icon}</span>
-                <span style="font-size: 0.6rem; margin-top: 4px; color: #71717a; text-align: center; width: 90%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                    ${attachment.file.name}
-                </span>
+                <span class="attachment-doc-name">${ChatCore ? ChatCore.escapeHtml(attachment.file.name) : attachment.file.name}</span>
             `;
         }
         
         item.innerHTML = `
             ${content}
-            <div class="remove-btn" title="Remove attachment">&times;</div>
+            <button type="button" class="remove-btn" title="Remove attachment" aria-label="Remove attachment">&times;</button>
         `;
         
         item.querySelector('.remove-btn').onclick = (e) => {
+            e.preventDefault();
             e.stopPropagation();
             removeAttachment(attachment.id);
         };
@@ -2873,9 +3371,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 URL.revokeObjectURL(attachedFiles[index].previewUrl);
             }
             attachedFiles.splice(index, 1);
-            const el = document.getElementById(`attach-${id}`);
-            if (el) el.remove();
         }
+        const el = document.getElementById(`attach-${id}`)
+            || (ui.attachmentPreview && ui.attachmentPreview.querySelector(`.attachment-item[data-id="${id}"]`));
+        if (el) el.remove();
     }
 
     function clearAttachments() {
@@ -2940,9 +3439,9 @@ document.addEventListener('DOMContentLoaded', () => {
         ui.welcomeState.style.display = 'none';
         ui.chatHistory.innerHTML = `
             <div id="summary-loading-row" class="msg-row ai" style="justify-content:center; padding:2rem;">
-                <div class="msg-bubble" style="display:flex; align-items:center; gap:12px; background:rgba(59,130,246,0.05); border:1px solid var(--neo-blue); box-shadow:0 0 18px rgba(59,130,246,0.15); padding:1rem 1.5rem; border-radius:12px;">
-                    <span class="material-symbols-outlined spin" style="font-size:1.3rem; color:var(--neo-blue);">autorenew</span>
-                    <span style="font-size:0.8rem; color:var(--neo-text-muted); font-weight:600; letter-spacing:0.05em;">GENERATING AI SECURITY SUMMARY…</span>
+                <div class="msg-bubble summary-loading-bubble">
+                    <span class="material-symbols-outlined spin summary-loading-icon">autorenew</span>
+                    <span class="summary-loading-text">GENERATING AI SECURITY SUMMARY…</span>
                 </div>
             </div>
         `;

@@ -6,11 +6,12 @@
 
 {% block extra_css %}
   <meta name="csrf-token" content="{{ csrf_token() }}" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/atom-one-dark.min.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/highlight.min.js"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/chat-tokens.css') }}" />
 
   
   <style>
@@ -461,9 +462,9 @@
       font-family: var(--font-primary);
       position: relative;
       word-break: break-word;
-      text-align: justify;
-      hyphens: auto;
-      -webkit-hyphens: auto;
+      text-align: left;
+      hyphens: none;
+      -webkit-hyphens: none;
     }
     .msg-bubble::before {
       content: attr(data-label);
@@ -516,7 +517,7 @@
       border-radius: 12px;
       color: #94a3b8;
       font-size: 0.85rem;
-      text-align: justify;
+      text-align: left;
       padding: 1rem 1.25rem;
       box-shadow: 0 4px 15px rgba(0,0,0,0.2);
     }
@@ -534,7 +535,7 @@
       backdrop-filter: blur(15px);
       -webkit-backdrop-filter: blur(15px);
       border-top: 1px solid var(--neo-border);
-      padding: 10px 15px calc(15px + var(--safe-bottom)) 15px;
+      padding: 10px 15px calc(15px + max(var(--safe-bottom), var(--keyboard-inset, 0px))) 15px;
       box-sizing: border-box;
       display: flex;
       flex-direction: column;
@@ -716,31 +717,7 @@
     /* Remove AI bubble glow */
     /* .msg-row.ai .msg-bubble::after { display: none; } */
 
-    /* Message Actions */
-    .msg-actions {
-      display: flex;
-      gap: 12px;
-      margin-top: 12px;
-      padding-top: 8px;
-      border-top: 1px solid rgba(255, 255, 255, 0.05);
-      justify-content: flex-end;
-    }
-    body.light-mode .msg-actions { border-top-color: rgba(0,0,0,0.05); }
-
-    .action-btn {
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      color: #94a3b8;
-      border-radius: 8px;
-      padding: 6px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      transition: all 0.2s ease;
-      cursor: pointer;
-    }
-    .action-btn:active { transform: scale(0.9); background: rgba(255, 255, 255, 0.1); color: white; }
-    body.light-mode .action-btn { background: #f8fafc; border-color: #e2e8f0; color: #64748b; }
+    /* Message Actions styling consolidated in chat-components.css */
 
     /* Terminal Styles */
     .terminal-container {
@@ -782,27 +759,7 @@
     .progress-fill { transition: width 0.4s ease; }
     .progress-line { border-left: 2px solid var(--neo-blue); background: rgba(59,130,246,0.05); }
 
-    /* Message Actions (Copy/Regen/Feedback) */
-    .msg-actions {
-      display: flex;
-      gap: 8px;
-      margin-top: 8px;
-      opacity: 0.4;
-      transition: opacity 0.2s;
-    }
-    .msg-bubble:hover .msg-actions { opacity: 1; }
-    .msg-actions .action-btn {
-      background: none;
-      border: none;
-      color: #71717a;
-      cursor: pointer;
-      padding: 4px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      border-radius: 4px;
-    }
-    .msg-actions .action-btn:hover { background: rgba(255,255,255,0.05); color: white; }
+    /* Message Actions (Copy/Regen/Feedback) consolidated in chat-components.css */
 
     /* Threat Highlighting */
     .threat-critical { color: #ef4444; font-weight: 700; text-shadow: 0 0 8px rgba(239, 68, 68, 0.4); }
@@ -1678,15 +1635,7 @@
     body.light-mode .ac-terminal { background: rgba(0,0,0,0.03); border-color: #e2e8f0; }
     body.light-mode .ac-terminal-header { background: #f8fafc; border-color: #e2e8f0; }
 
-    .ai-followup-tray { display: flex; flex-direction: column; gap: 8px; margin-top: 1.25rem; padding-top: 0.85rem; border-top: 1px dashed rgba(255, 255, 255, 0.05); }
-    body.light-mode .ai-followup-tray { border-top-color: rgba(0,0,0,0.05); }
-    .ai-followup-card { display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 8px; cursor: pointer; transition: all 0.2s; position: relative; }
-    .ai-followup-card:active { background: rgba(255, 255, 255, 0.05); transform: translateX(2px); }
-    .ai-followup-card .card-text { font-size: 0.78rem; color: #e2e8f0; }
-    .ai-followup-card.action { border-left: 3px solid var(--neo-blue); }
-    .ai-followup-card.action .card-icon { color: var(--neo-blue); }
-    body.light-mode .ai-followup-card { background: #f8fafc; border-color: #e2e8f0; }
-    body.light-mode .ai-followup-card .card-text { color: #1e293b; }
+    /* Follow-up Pills styled via chat-components.css */
 
     .grid-intro-banner { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; margin: 0.5rem 0; }
     .grid-intro-banner .grid-icon { color: var(--neo-blue); font-size: 1.5rem; }
@@ -1698,18 +1647,14 @@
     .memory-updated-chip .material-symbols-outlined { color: var(--neo-cyan); font-size: 0.85rem; }
     body.light-mode .memory-updated-chip { color: #64748b; border-top-color: rgba(0,0,0,0.05); }
 
-    .ai-identity { font-family: var(--font-code); font-size: 0.6rem; font-weight: 700; letter-spacing: 0.15em; color: #52525b; text-transform: uppercase; margin-bottom: 0.6rem; padding-bottom: 0.3rem; border-bottom: 1px solid rgba(255, 255, 255, 0.05); display: inline-block; opacity: 0.7; }
-    body.light-mode .ai-identity { color: #94a3b8; border-bottom-color: rgba(0,0,0,0.05); }
+    /* .ai-identity consolidated in chat-components.css */
   </style>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/chat-components.css') }}" />
 {% endblock %}
 
 {% block content %}
   <script type="application/json" id="preloaded-sessions-data">{{ initial_sessions | tojson | safe }}</script>
   <script type="application/json" id="active-session-id-data">"{{ active_session_id }}"</script>
-  <script>
-    window.PRELOADED_SESSIONS = JSON.parse(document.getElementById('preloaded-sessions-data').textContent);
-    window.ACTIVE_SESSION_ID = JSON.parse(document.getElementById('active-session-id-data').textContent);
-  </script>
 
 <div class="mobile-layout">
     <!-- Header -->
@@ -1733,7 +1678,7 @@
     <div class="mobile-panel panel-left" id="panel-left">
         <div class="panel-header">
             <span>History</span>
-            <button class="panel-close" id="close-left"><span class="material-symbols-outlined">close</span></button>
+            <button class="panel-close" id="close-left" aria-label="Close history panel"><span class="material-symbols-outlined">close</span></button>
         </div>
         <div class="panel-body">
             <div class="search-container">
@@ -1762,33 +1707,30 @@
                        <!-- Dynamically populated by JS to match desktop pool -->
                   </div>
               </div>
+              <div id="chat-sr-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="false"></div>
               <div class="chat-history" id="chat-history"></div>
-              <div class="typing-indicator" id="typing-indicator" style="display:none; padding: 10px;">
-                   <div class="msg-row ai">
-                     <div class="msg-bubble typing-bubble">
-                       <div class="typing-container">
-                         <div class="typing-dots">
-                           <span></span><span></span><span></span>
-                         </div>
-                         <div class="typing-status-text">Analyst is computing response...</div>
-                       </div>
-                     </div>
-                   </div>
-              </div>
+              <button type="button" id="jump-to-latest-btn" class="jump-to-latest-btn" aria-label="Jump to latest message">
+                <span class="jump-unread-dot" aria-hidden="true"></span>
+                <span>Jump to latest</span>
+                <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">arrow_downward</span>
+              </button>
          </div>
     </main>
 
     <!-- Fixed Input Area -->
     <div class="mobile-input-bar">
+         <div id="slash-command-menu" class="command-listbox-popover"></div>
+         <div id="mention-command-menu" class="command-listbox-popover"></div>
+         <div class="composer-mentions-row" id="composer-mentions-row" style="display: none;"></div>
          <div class="attachment-preview-area" id="attachment-preview-area"></div>
          <div class="input-top-level">
-              <textarea id="user-input" rows="1" placeholder="Issue command..."></textarea>
-              <button id="send-btn" class="send-btn"><span class="material-symbols-outlined">arrow_upward</span></button>
+              <textarea id="user-input" rows="1" placeholder="Ask anything, / for commands, @ to mention..."></textarea>
+              <button type="button" id="send-btn" class="send-btn" aria-label="Send message"><span class="material-symbols-outlined">arrow_upward</span></button>
          </div>
          <div class="input-bottom-level">
               <div style="display: flex; gap: 8px;">
-                  <button id="attachment-plus-btn" class="icon-btn"><span class="material-symbols-outlined">add</span></button>
-                  <button id="mobile-settings-btn" class="icon-btn" style="pointer-events: auto;"><span class="material-symbols-outlined">settings_suggest</span></button>
+                  <button id="attachment-plus-btn" class="icon-btn" aria-label="Attach file"><span class="material-symbols-outlined">add</span></button>
+                  <button id="mobile-settings-btn" class="icon-btn" style="pointer-events: auto;" aria-label="Open Command Center settings"><span class="material-symbols-outlined">settings_suggest</span></button>
               </div>
               
               <input type="hidden" id="selected-model-value" value="gemini-2.5-flash" />
@@ -1803,14 +1745,31 @@
 
     <!-- Modals as Bottom Sheets -->
 
+    <div id="global-command-palette" class="cmd-palette-backdrop"></div>
+    <div id="ticket-modal-root" class="ticket-modal-backdrop"></div>
+    <div id="entity-popover" class="entity-popover" role="dialog" aria-label="Entity details"></div>
+
+    <!-- Finding Inspector Bottom Sheet (Phase 6.2) -->
+    <div class="bottom-sheet" id="inspector-sheet" style="height: 82vh;">
+         <div class="sheet-handle"></div>
+         <div id="inspector-sheet-slot" style="display: flex; flex-direction: column; height: calc(100% - 20px);"></div>
+    </div>
+
+    <!-- Quick-Launch Scanner Bottom Sheet (Phase 3.2) -->
+    <div class="bottom-sheet" id="quick-launch-sheet">
+         <div class="sheet-handle"></div>
+         <div id="quick-launch-slot" style="display: none;"></div>
+    </div>
+
     <!-- Model Selector Bottom Sheet -->
     <div class="bottom-sheet" id="model-sheet">
          <div class="sheet-handle"></div>
          <div style="font-weight: 700; margin-bottom: 15px;">Select AI Model</div>
          <div class="model-opt selected" data-value="gemini-2.5-flash" style="padding: 12px 0; border-bottom: 1px solid var(--neo-border); cursor: pointer;">Gemini 2.5 Flash</div>
-         <div class="model-opt" data-value="gemini-3.5-flash" style="padding: 12px 0; border-bottom: 1px solid var(--neo-border); cursor: pointer;">Gemini 3.5 Flash</div>
          <div class="model-opt" data-value="gemini-3.1-flash-lite" style="padding: 12px 0; border-bottom: 1px solid var(--neo-border); cursor: pointer;">Gemini 3.1 Flash Lite</div>
-         <div class="model-opt" data-value="local" style="padding: 12px 0; cursor: pointer;">NetShield Local (Qwen)</div>
+         <div class="model-opt" data-value="local-qwen3-4b" style="padding: 12px 0; border-bottom: 1px solid var(--neo-border); cursor: pointer;">Qwen3 4B (Local)</div>
+         <div class="model-opt" data-value="local-qwen3.5-4b" style="padding: 12px 0; border-bottom: 1px solid var(--neo-border); cursor: pointer;">Qwen3.5 4B (Local)</div>
+         <div class="model-opt" data-value="local-qwen2.5-coder-3b" style="padding: 12px 0; cursor: pointer;">Qwen2.5 3B (Fast Local)</div>
     </div>
 
     <!-- Attachment Select Bottom Sheet -->
@@ -1840,7 +1799,7 @@
          <div class="sheet-handle"></div>
          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
              <div style="font-weight: 700;">Infrastructure Topology</div>
-             <button id="close-topology-btn" style="background: none; border: none; color: white;"><span class="material-symbols-outlined">close</span></button>
+             <button id="close-topology-btn" aria-label="Close topology view" style="background: none; border: none; color: var(--text);"><span class="material-symbols-outlined">close</span></button>
          </div>
          <div id="vis-network-container" style="width: 100%; height: calc(100% - 40px); background: #000; border-radius: 12px; border: 1px solid var(--neo-border);"></div>
     </div>
@@ -1859,6 +1818,13 @@
                            <div style="font-size: 0.7rem; color: #71717a;">Don't save analysis history</div>
                        </div>
                        <input type="checkbox" id="setting-incognito" style="width: 20px; height: 20px; accent-color: var(--neo-blue);" />
+                  </div>
+                  <div style="display: flex; justify-content: space-between; align-items: center;">
+                       <div>
+                           <div style="font-size: 0.85rem; font-weight: 600;">Redaction / Demo mode</div>
+                           <div style="font-size: 0.7rem; color: #71717a;">Blur IPs, domains, emails &amp; tokens</div>
+                       </div>
+                       <input type="checkbox" id="setting-redaction" style="width: 20px; height: 20px; accent-color: var(--neo-blue);" />
                   </div>
                   
                   <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -1886,6 +1852,12 @@
                    <button id="cc-view-topology" class="btn-neo-action" style="background: rgba(59, 130, 246, 0.05); border: 1px solid rgba(59, 130, 246, 0.2); color: var(--neo-blue);">
                        <span class="material-symbols-outlined" style="font-size: 1.1rem;">hub</span> Topology
                    </button>
+                   <button id="cc-share-session" class="btn-neo-action" style="background: transparent; border: 1px solid var(--neo-border); color: #d4d4d8;">
+                       <span class="material-symbols-outlined" style="font-size: 1.1rem;">share</span> Share Link
+                   </button>
+                   <button id="cc-export-pdf" class="btn-neo-action" style="background: transparent; border: 1px solid var(--neo-border); color: #d4d4d8;">
+                       <span class="material-symbols-outlined" style="font-size: 1.1rem;">picture_as_pdf</span> Export PDF
+                   </button>
                    <button id="btn-download-transcript" class="btn-neo-action" style="background: transparent; border: 1px solid var(--neo-border); color: #d4d4d8;">
                        <span class="material-symbols-outlined" style="font-size: 1.1rem;">download</span> Export
                    </button>
@@ -1908,6 +1880,7 @@
 <!-- VIS.JS For Topology -->
 <script type="text/javascript" src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
 
+<script src="{{ url_for('static', filename='js/chat-core.js') }}"></script>
 <script src="{{ url_for('static', filename='js/chatbot_mobile.js') }}"></script>
 {% endblock %}
 

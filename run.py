@@ -228,19 +228,33 @@ def log_request_info():
 @app.after_request
 def apply_security_headers(response):
     """Applies strict security headers including Content Security Policy (CSP) and Clickjacking defense."""
-    # Content Security Policy (CSP)
-    csp_policy = (
-        "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
-        "font-src 'self' data: https://fonts.gstatic.com https://fonts.googleapis.com; "
-        "img-src 'self' data: blob: https:; "
-        "connect-src 'self' ws: wss: http: https:; "
-        "frame-ancestors 'none'; "
-        "object-src 'none'; "
-        "base-uri 'self'; "
-        "form-action 'self';"
-    )
+    is_chatbot_page = request.endpoint == 'chatbot_bp.chatbot_page'
+    if is_chatbot_page:
+        csp_policy = (
+            "default-src 'self'; "
+            "script-src 'self' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
+            "font-src 'self' data: https://fonts.gstatic.com https://fonts.googleapis.com; "
+            "img-src 'self' data: blob: https:; "
+            "connect-src 'self' ws: wss: http: https:; "
+            "frame-ancestors 'none'; "
+            "object-src 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self';"
+        )
+    else:
+        csp_policy = (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
+            "font-src 'self' data: https://fonts.gstatic.com https://fonts.googleapis.com; "
+            "img-src 'self' data: blob: https:; "
+            "connect-src 'self' ws: wss: http: https:; "
+            "frame-ancestors 'none'; "
+            "object-src 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self';"
+        )
     response.headers['Content-Security-Policy'] = csp_policy
 
     # Clickjacking Defense

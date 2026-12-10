@@ -1,0 +1,172 @@
+/* ==========================================================================
+   NetShieldAI Chat Design Tokens (Phase 0.1)
+   All theme colours, severity palette (WCAG AA >= 4.5:1), spacing, radii,
+   shadows, typography, and reduced-motion rules live here.
+   ========================================================================== */
+
+:root {
+  /* Core Surfaces & Text (Dark Default) */
+  --bg: #09090b;
+  --surface-1: #111115;
+  --surface-2: #18181d;
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --text: #f1f5f9;
+  --text-muted: #94a3b8;
+
+  /* Brand & Semantic Accents */
+  --accent: #3b82f6;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --danger: #f87171;
+  --warning: #fbbf24;
+  --success: #34d399;
+
+  /* Severity Palette (>= 4.5:1 contrast for fg on bg/surface-1) */
+  --sev-critical: #ef4444;
+  --sev-critical-bg: rgba(239, 68, 68, 0.16);
+  --sev-critical-fg: #fca5a5;
+
+  --sev-high: #f97316;
+  --sev-high-bg: rgba(249, 115, 22, 0.16);
+  --sev-high-fg: #fdba74;
+
+  --sev-medium: #eab308;
+  --sev-medium-bg: rgba(234, 179, 8, 0.16);
+  --sev-medium-fg: #fde047;
+
+  --sev-low: #3b82f6;
+  --sev-low-bg: rgba(59, 130, 246, 0.16);
+  --sev-low-fg: #93c5fd;
+
+  --sev-info: #06b6d4;
+  --sev-info-bg: rgba(6, 182, 212, 0.16);
+  --sev-info-fg: #67e8f9;
+
+  /* Spacing Scale */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  /* Radii */
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 20px;
+  --r-pill: 9999px;
+
+  /* Elevation & Shadows */
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.6);
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur: 180ms;
+
+  /* Typography */
+  --font-ui: 'Inter', 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Layout Measure */
+  --chat-column-max: 780px;
+}
+
+/* Explicit Light Theme */
+body.light-mode {
+  --bg: #f8fafc;
+  --surface-1: #ffffff;
+  --surface-2: #f1f5f9;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --text: #0f172a;
+  --text-muted: #475569;
+
+  --accent: #4f46e5;
+  --accent-soft: rgba(79, 70, 229, 0.10);
+  --danger: #dc2626;
+  --warning: #d97706;
+  --success: #059669;
+
+  /* Light Mode Severity Palette (>= 4.5:1 contrast for fg on bg) */
+  --sev-critical: #dc2626;
+  --sev-critical-bg: #fee2e2;
+  --sev-critical-fg: #991b1b;
+
+  --sev-high: #ea580c;
+  --sev-high-bg: #ffedd5;
+  --sev-high-fg: #9a3412;
+
+  --sev-medium: #ca8a04;
+  --sev-medium-bg: #fef9c3;
+  --sev-medium-fg: #854d0e;
+
+  --sev-low: #2563eb;
+  --sev-low-bg: #dbeafe;
+  --sev-low-fg: #1e40af;
+
+  --sev-info: #0891b2;
+  --sev-info-bg: #cffafe;
+  --sev-info-fg: #155e75;
+
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.08);
+  --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.12);
+}
+
+/* OS Preference Fallback when user has not explicitly saved a theme */
+@media (prefers-color-scheme: light) {
+  body.theme-auto:not(.light-mode) {
+    --bg: #f8fafc;
+    --surface-1: #ffffff;
+    --surface-2: #f1f5f9;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text: #0f172a;
+    --text-muted: #475569;
+    --accent: #4f46e5;
+    --accent-soft: rgba(79, 70, 229, 0.10);
+    --danger: #dc2626;
+    --warning: #d97706;
+    --success: #059669;
+    --sev-critical: #dc2626;
+    --sev-critical-bg: #fee2e2;
+    --sev-critical-fg: #991b1b;
+    --sev-high: #ea580c;
+    --sev-high-bg: #ffedd5;
+    --sev-high-fg: #9a3412;
+    --sev-medium: #ca8a04;
+    --sev-medium-bg: #fef9c3;
+    --sev-medium-fg: #854d0e;
+    --sev-low: #2563eb;
+    --sev-low-bg: #dbeafe;
+    --sev-low-fg: #1e40af;
+    --sev-info: #0891b2;
+    --sev-info-bg: #cffafe;
+    --sev-info-fg: #155e75;
+    --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06);
+    --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.08);
+    --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.12);
+  }
+}
+
+/* Reduced Motion Accessibility Guard */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .followup-pill:hover,
+  .freq-option:hover,
+  .action-btn:hover,
+  .send-btn:hover {
+    transform: none !important;
+  }
+}

@@ -11,9 +11,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet" />
 
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/atom-one-dark.min.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/highlight.min.js"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/chat-tokens.css') }}" />
 
   <style>
     :root {
@@ -35,7 +36,7 @@
       
       --sidebar-width: 320px;
       --sidebar-collapsed-width: 68px;
-      --content-width: 1000px;
+      --content-width: var(--chat-column-max, 780px);
       --navbar-height: 64px; 
     }
 
@@ -699,6 +700,21 @@
       transition: 0.2s;
     }
 
+    /* Suppress global hud_components.css ::after blue triangle so only the Material chevron shows on the right */
+    .custom-select-trigger::after {
+      display: none !important;
+      content: none !important;
+    }
+
+    .custom-select-trigger .material-symbols-outlined {
+      margin-left: auto;
+      transition: transform 0.2s ease;
+    }
+
+    .custom-select.open .custom-select-trigger .material-symbols-outlined {
+      transform: rotate(180deg);
+    }
+
     body.light-mode .custom-select-trigger {
         background: #ffffff;
         border-color: var(--neo-border);
@@ -1104,7 +1120,7 @@
       margin: auto;
       text-align: center;
       width: 100%;
-      max-width: 960px;
+      max-width: var(--chat-column-max, 780px);
     }
     .chat-hero h1 {
       font-size: clamp(2rem, 6vw, 4rem);
@@ -1247,7 +1263,7 @@
 
     /* Chat History — centered readable column */
     #chat-history {
-      max-width: 960px;
+      max-width: var(--chat-column-max, 780px);
       width: 100%;
       margin: 0 auto;
     }
@@ -1275,83 +1291,30 @@
       position: relative;
       box-shadow: 0 4px 15px rgba(0,0,0,0.2);
       transition: max-width 0.3s ease;
-      text-align: justify;
+      text-align: left;
       word-break: break-word;
       hyphens: none;
       /* Ensure actions/labels don't get clipped */
       overflow: visible;
     }
 
-    /* Response Actions Bar */
-    .msg-actions {
-      display: flex;
+    /* Integrated Identity Tags (non-AI fallback rows; AI header styled in chat-components.css) */
+    .msg-identity {
+      display: inline-flex;
       align-items: center;
       gap: 0.5rem;
-      margin-top: 1rem;
-      padding-top: 0.75rem;
-      border-top: 1px solid rgba(255, 255, 255, 0.05);
-      opacity: 0.7;
-      transition: opacity 0.3s ease;
-    }
-    .msg-bubble:hover .msg-actions {
-      opacity: 1;
-    }
-    
-    .action-btn {
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid rgba(255, 255, 255, 0.05);
-      border-radius: 6px;
-      padding: 4px 6px;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      color: #94a3b8;
-      transition: all 0.2s ease;
-    }
-    .action-btn:hover {
-      background: rgba(255, 255, 255, 0.08);
-      border-color: rgba(255, 255, 255, 0.15);
-      color: #f8fafc;
-      transform: translateY(-1px);
-    }
-    .action-btn:active {
-      transform: translateY(0);
-    }
-    .action-btn.feedback-btn.up:hover {
-      color: #10b981;
-      border-color: rgba(16, 185, 129, 0.3);
-      box-shadow: 0 0 12px rgba(16, 185, 129, 0.12);
-    }
-    .action-btn.feedback-btn.down:hover {
-      color: #fb7185;
-      border-color: rgba(251, 113, 133, 0.3);
-      box-shadow: 0 0 12px rgba(251, 113, 133, 0.12);
-    }
-    .action-btn.regen-btn:hover {
-      color: var(--neo-blue);
-      border-color: rgba(59, 130, 246, 0.3);
-      box-shadow: 0 0 12px rgba(59, 130, 246, 0.12);
-    }
-
-    /* Integrated Identity Tags */
-    .msg-identity {
-      display: flex;
-      align-items: center;
-      gap: 0.6rem;
       font-family: var(--font-mono, 'JetBrains Mono', monospace);
-      font-size: 0.62rem;
-      font-weight: 700;
+      font-size: 0.68rem;
+      font-weight: 600;
       text-transform: uppercase;
-      letter-spacing: 0.1em;
-      color: #52525b;
-      margin-bottom: 0.25rem;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.05); /* Full-width divider line */
-      padding-bottom: 0.25rem;
-      width: 100%;
-      transition: color 0.3s;
+      letter-spacing: 0.08em;
+      color: var(--text-muted);
+      margin-bottom: 0.35rem;
+      padding-bottom: 0;
+      border-bottom: none;
+      width: auto;
+      transition: color 0.2s;
     }
-    .msg-bubble:hover .msg-identity { color: var(--neo-blue); }
     .msg-identity span { font-size: 0.9rem !important; }
 
     /* Fix potential overlap with attachments */
@@ -1978,45 +1941,7 @@
         box-shadow: 0 10px 30px rgba(99, 102, 241, 0.06);
     }
 
-    /* Message Actions (Hover Buttons) */
-    .msg-actions {
-      display: flex;
-      gap: 0.5rem;
-      margin-top: 1.25rem;
-      opacity: 0;
-      transition: all 0.2s ease-in-out;
-      border-top: 1px solid rgba(255,255,255,0.08);
-      padding-top: 0.75rem;
-      pointer-events: none; /* Prevent accidental clicks when hidden */
-    }
-    .msg-bubble:hover .msg-actions {
-      opacity: 1;
-      pointer-events: auto;
-    }
-    .action-btn {
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid var(--neo-border);
-      color: #71717a;
-      padding: 4px 8px;
-      border-radius: 4px;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      font-size: 0.7rem;
-      font-weight: 600;
-      transition: all 0.2s;
-    }
-    body.light-mode .action-btn {
-      background: var(--bg-secondary);
-    }
-    .action-btn:hover {
-      background: var(--neo-blue);
-      color: white;
-      border-color: var(--neo-blue);
-    }
-    .action-btn.feedback-btn.up:hover { background: #10b981; border-color: #10b981; }
-    .action-btn.feedback-btn.down:hover { background: #ef4444; border-color: #ef4444; }
+    /* Response Actions styling now lives in chat-components.css */
 
     /* Threat Highlighting */
     .threat-critical, .threat-high { color: #ef4444 !important; font-weight: 700; }
@@ -3814,101 +3739,7 @@
       .sidebar { display: none; }
       .command-center { width: 100%; right: -100%; }
     }
-    /* --- Phase 5: Agentic UI Elements --- */
-    
-    /* Follow-up Tray */
-    .ai-followup-tray {
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-        margin-top: 1.5rem;
-        padding-top: 1rem;
-        border-top: 1px dashed rgba(255, 255, 255, 0.05);
-    }
-    body.light-mode .ai-followup-tray {
-        border-top-color: rgba(0, 0, 0, 0.05);
-    }
-
-    /* AI Card Base (Ref: grid-intro-banner) */
-    .ai-followup-card {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        padding: 10px 14px;
-        background: rgba(255, 255, 255, 0.02);
-        border: 1px solid rgba(255, 255, 255, 0.06);
-        border-radius: 10px;
-        cursor: pointer;
-        transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-        position: relative;
-        overflow: hidden;
-    }
-
-    .ai-followup-card:hover {
-        background: rgba(255, 255, 255, 0.05);
-        border-color: rgba(255, 255, 255, 0.12);
-        transform: translateX(4px);
-    }
-    
-    .ai-followup-card .card-icon {
-        font-size: 1.25rem;
-        flex-shrink: 0;
-    }
-
-    .ai-followup-card .card-content {
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-    }
-
-    .ai-followup-card .card-label {
-        font-family: var(--font-code);
-        font-size: 0.6rem;
-        font-weight: 800;
-        text-transform: uppercase;
-        letter-spacing: 0.1em;
-        opacity: 0.5;
-    }
-
-    .ai-followup-card .card-text {
-        font-size: 0.8rem;
-        color: #e2e8f0;
-        font-weight: 500;
-    }
-
-    /* Action Variant */
-    .ai-followup-card.action {
-        border-left: 3px solid var(--neo-blue);
-    }
-    .ai-followup-card.action .card-icon { color: var(--neo-blue); }
-    .ai-followup-card.action .card-label { color: var(--neo-blue); }
-    
-    .ai-followup-card.action::after {
-        content: 'INITIATE';
-        position: absolute;
-        right: 14px;
-        font-family: var(--font-code);
-        font-size: 0.55rem;
-        font-weight: 800;
-        background: rgba(59, 130, 246, 0.1);
-        color: var(--neo-blue);
-        padding: 2px 8px;
-        border-radius: 4px;
-        border: 1px solid rgba(59, 130, 246, 0.2);
-        opacity: 0;
-        transition: opacity 0.2s;
-    }
-    .ai-followup-card.action:hover::after {
-        opacity: 1;
-    }
-
-    body.light-mode .ai-followup-card {
-        background: #f8fafc;
-        border-color: #e2e8f0;
-    }
-    body.light-mode .ai-followup-card .card-text { color: #1e293b; }
-    body.light-mode .ai-followup-card:hover { background: #f1f5f9; }
+    /* --- Phase 1+: Follow-up Pills moved to chat-components.css --- */
 
 
     /* Grid Intro Banner */
@@ -3975,39 +3806,19 @@
         border-top-color: rgba(0,0,0,0.05);
     }
 
-    /* AI Identity Label */
-    .ai-identity {
-        font-family: var(--font-code);
-        font-size: 0.65rem;
-        font-weight: 700;
-        letter-spacing: 0.15em;
-        color: #52525b;
-        text-transform: uppercase;
-        margin-bottom: 0.75rem;
-        padding-bottom: 0.35rem;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-        display: inline-block;
-        opacity: 0.7;
-    }
-    body.light-mode .ai-identity {
-        color: #94a3b8;
-        border-bottom-color: rgba(0,0,0,0.05);
-    }
+    /* AI Identity badge styling lives in chat-components.css */
   </style>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/chat-components.css') }}" />
 {% endblock %}
 
 {% block content %}
-  {# PRE-FETCHED DATA INJECTION #}
+  {# PRE-FETCHED DATA INJECTION (inert JSON read by chat-core.js) #}
   <script type="application/json" id="preloaded-sessions-data">{{ initial_sessions | tojson | safe }}</script>
   <script type="application/json" id="active-session-id-data">"{{ active_session_id }}"</script>
-  <script>
-    window.PRELOADED_SESSIONS = JSON.parse(document.getElementById('preloaded-sessions-data').textContent);
-    window.ACTIVE_SESSION_ID = JSON.parse(document.getElementById('active-session-id-data').textContent);
-  </script>
 
   <div class="app-layout">
     <aside class="sidebar">
-      <button id="sidebar-toggle" class="sidebar-toggle" title="Toggle Sidebar (Ctrl+B)">
+      <button id="sidebar-toggle" class="sidebar-toggle" title="Toggle Sidebar (Ctrl+B)" aria-label="Toggle sidebar">
         <span class="material-symbols-outlined" style="font-size: 1.1rem;">chevron_left</span>
       </button>
 
@@ -4027,7 +3838,7 @@
       <div class="sidebar-header">
         <div class="brand-row">
           <span class="brand-title">NetShield AI</span>
-          <button id="new-chat-btn" class="btn-new-chat" title="New Analysis (Ctrl+M)">
+          <button id="new-chat-btn" class="btn-new-chat" title="New Analysis (Ctrl+M)" aria-label="New analysis chat">
             <span class="material-symbols-outlined" style="font-size: 1.2rem;">add</span>
           </button>
         </div>
@@ -4068,7 +3879,7 @@
                 <span class="material-symbols-outlined" style="font-size: 1.1rem; color: var(--neo-blue);">sim_card</span>
                 <span class="file-name" id="selected-filename">report.pdf</span>
               </div>
-              <button class="btn-remove-file" id="remove-file-btn" title="Remove File">
+              <button class="btn-remove-file" id="remove-file-btn" title="Remove File" aria-label="Remove attached file">
                 <span class="material-symbols-outlined" style="font-size: 1rem;">close</span>
               </button>
             </div>
@@ -4084,19 +3895,23 @@
                 <div class="custom-options">
                   <div class="custom-option selected" data-value="gemini-2.5-flash">
                     <span class="option-title">Gemini 2.5 Flash</span>
-                    <span class="option-desc">Cloud / Fast & Reliable (Recommended)</span>
-                  </div>
-                  <div class="custom-option" data-value="gemini-3.5-flash">
-                    <span class="option-title">Gemini 3.5 Flash</span>
-                    <span class="option-desc">Cloud / Advanced Reasoning (Balanced)</span>
+                    <span class="option-desc">Cloud / Fast & Agentic (Recommended)</span>
                   </div>
                   <div class="custom-option" data-value="gemini-3.1-flash-lite">
                     <span class="option-title">Gemini 3.1 Flash Lite</span>
                     <span class="option-desc">Cloud / Lightweight & Ultra-Fast</span>
                   </div>
-                  <div class="custom-option" data-value="local">
-                    <span class="option-title">NetShield Local</span>
-                    <span class="option-desc">Offline / Privacy First (Qwen)</span>
+                  <div class="custom-option" data-value="local-qwen3-4b">
+                    <span class="option-title">Qwen3 4B Instruct (Local)</span>
+                    <span class="option-desc">Offline / Fast Tool-Calling &amp; SecOps</span>
+                  </div>
+                  <div class="custom-option" data-value="local-qwen3.5-4b">
+                    <span class="option-title">Qwen3.5 4B (Local)</span>
+                    <span class="option-desc">Offline / Deep Reasoning &amp; Code</span>
+                  </div>
+                  <div class="custom-option" data-value="local-qwen2.5-coder-3b">
+                    <span class="option-title">Qwen2.5 Coder 3B (Local)</span>
+                    <span class="option-desc">Offline / Lightweight Legacy Failsafe</span>
                   </div>
                 </div>
               </div>
@@ -4108,7 +3923,7 @@
               <span class="material-symbols-outlined icon" style="font-size: 1.1rem;">bolt</span>
             </button>
 
-            <div id="upload-status" style="margin-top: 5px; font-size: 0.7rem; text-align: center; color: #666; font-family: var(--font-code);"></div>
+            <div id="upload-status" style="margin-top: 5px; font-size: 0.7rem; text-align: center; color: var(--text-muted); font-family: var(--font-code);"></div>
           </div>
         </div>
       </div>
@@ -4121,14 +3936,14 @@
     </aside>
 
     <main class="chat-interface">
-      <button class="cc-toggle-btn" id="cc-toggle" title="Command Center">
+      <button class="cc-toggle-btn" id="cc-toggle" title="Command Center" aria-label="Open Command Center">
         <span class="material-symbols-outlined">tune</span>
       </button>
 
       <div class="command-center" id="command-center">
         <div class="cc-header">
           <span class="cc-title">Command Center</span>
-          <button class="btn-remove-file" id="cc-close"><span class="material-symbols-outlined">close</span></button>
+          <button class="btn-remove-file" id="cc-close" aria-label="Close Command Center"><span class="material-symbols-outlined">close</span></button>
         </div>
         <div class="cc-content">
           <section class="cc-section">
@@ -4175,6 +3990,18 @@
                 </label>
               </div>
             </div>
+            <div class="cc-option" style="margin-top: 10px;">
+              <div class="cc-row">
+                <div>
+                  <div class="cc-label">Redaction / Demo Mode</div>
+                  <div class="cc-desc">Blur IPs, domains, emails &amp; tokens</div>
+                </div>
+                <label class="neo-switch">
+                  <input type="checkbox" id="setting-redaction">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
           </section>
 
           <section class="cc-section">
@@ -4197,9 +4024,17 @@
 
           <section class="cc-section">
             <span class="cc-section-title">Data Exports</span>
-            <button class="btn-cc-action" id="cc-download-transcript">
-              <span class="material-symbols-outlined" style="font-size: 1rem;">download</span> Export Transcript (.txt)
-            </button>
+            <div style="display: flex; flex-direction: column; gap: 0.6rem;">
+              <button class="btn-cc-action" id="cc-export-pdf">
+                <span class="material-symbols-outlined" style="font-size: 1rem;">picture_as_pdf</span> Export PDF Report
+              </button>
+              <button class="btn-cc-action" id="cc-share-session">
+                <span class="material-symbols-outlined" style="font-size: 1rem;">share</span> Copy Expiring Share Link
+              </button>
+              <button class="btn-cc-action" id="cc-download-transcript">
+                <span class="material-symbols-outlined" style="font-size: 1rem;">download</span> Export Transcript (.txt)
+              </button>
+            </div>
           </section>
         </div>
       </div>
@@ -4211,83 +4046,104 @@
           
 
 
-          <p style="color: #666; font-size: 1rem; margin-bottom: 2rem;">
+          <p style="color: var(--text-muted); font-size: 1rem; margin-bottom: 2rem;">
             Autonomous security consultant ready.<br />Upload a report via the sidebar or start chatting to query the Knowledgebase.
           </p>
           <div class="suggestions" id="suggestion-grid"></div>
         </div>
 
+        <div id="chat-sr-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="false"></div>
         <div id="chat-history"></div>
+        <button type="button" id="jump-to-latest-btn" class="jump-to-latest-btn" aria-label="Jump to latest message">
+          <span class="jump-unread-dot" aria-hidden="true"></span>
+          <span>Jump to latest</span>
+          <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">arrow_downward</span>
+        </button>
       </div>
 
       <div class="input-zone">
         <div class="input-container-inner">
-          <!-- Sleek aligned loading/status indicator -->
-          <div id="typing-indicator" style="display: none;">
-            <div class="thinking-status-bar">
-              <div class="thinking-glow-dot"></div>
-              <div class="typing-status-text">Analyst is computing response...</div>
-              <div class="thinking-scan-bar">
-                <div class="thinking-scan-progress"></div>
+
+          <div class="composer-slot-anchor">
+            <div id="slash-command-menu" class="command-listbox-popover"></div>
+            <div id="mention-command-menu" class="command-listbox-popover"></div>
+            <div id="quick-launch-slot" style="display: none;"></div>
+            <div class="attachment-preview-area" id="attachment-preview-area"></div>
+
+            <div class="input-wrapper">
+              <!-- Hidden Multimodal Input -->
+              <input type="file" id="multimodal-file-input" style="display: none;" multiple />
+
+              <div class="composer-mentions-row" id="composer-mentions-row" style="display: none;"></div>
+
+              <textarea id="user-input" class="chat-input" placeholder="Ask anything, type / for commands or @ to mention..." autocomplete="off" rows="1"></textarea>
+
+              <div class="composer-toolbar">
+                <div class="composer-toolbar-left">
+                  <div style="position: relative;">
+                    <button type="button" class="attachment-plus-btn" id="attachment-plus-btn" title="Add attachment" aria-label="Add attachment">
+                      <span class="material-symbols-outlined">add</span>
+                    </button>
+
+                    <div class="attachment-menu" id="attachment-menu">
+                      <div class="attachment-option" id="attach-image">
+                        <span class="material-symbols-outlined">image</span>
+                        <span class="opt-label">Images &amp; Diagrams</span>
+                        <span class="opt-shortcut">IMG</span>
+                      </div>
+                      <div class="attachment-option" id="attach-doc">
+                        <span class="material-symbols-outlined">description</span>
+                        <span class="opt-label">Logs, JSON, Configs</span>
+                        <span class="opt-shortcut">TXT</span>
+                      </div>
+                      <div class="attachment-option" id="attach-pcap">
+                        <span class="material-symbols-outlined">settings_input_component</span>
+                        <span class="opt-label">Network Captures</span>
+                        <span class="opt-shortcut">PCAP</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button type="button" class="composer-slash-hint" id="composer-slash-btn" title="Browse slash commands (/)" aria-label="Open slash commands">
+                    <kbd>/</kbd>
+                    <span>Commands</span>
+                  </button>
+                </div>
+
+                <div class="composer-toolbar-right">
+                  <div class="model-select-compact">
+                    <button type="button" class="model-trigger-compact" id="model-trigger-compact" aria-label="Select AI model">
+                      <span class="current-model-text">Gemini 2.5 Flash</span>
+                      <span class="material-symbols-outlined" style="font-size: 1rem;">expand_less</span>
+                    </button>
+                    <div class="model-dropdown-compact" id="model-dropdown-compact">
+                      <div class="model-opt selected" data-value="gemini-2.5-flash">Gemini 2.5 Flash</div>
+                      <div class="model-opt" data-value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite</div>
+                      <div class="model-opt" data-value="local-qwen3-4b">Qwen3 4B (Local)</div>
+                      <div class="model-opt" data-value="local-qwen3.5-4b">Qwen3.5 4B (Local)</div>
+                      <div class="model-opt" data-value="local-qwen2.5-coder-3b">Qwen2.5 3B (Fast Local)</div>
+                    </div>
+                  </div>
+                  <button type="button" id="send-btn" class="send-btn" title="Send message" aria-label="Send message"><span class="material-symbols-outlined">arrow_upward</span></button>
+                </div>
               </div>
             </div>
-          </div>
-
-          <div class="attachment-preview-area" id="attachment-preview-area"></div>
-          
-          <div class="input-wrapper">
-            <!-- Hidden Multimodal Input -->
-            <input type="file" id="multimodal-file-input" style="display: none;" multiple />
-            
-            <div style="position: relative;">
-               <button class="attachment-plus-btn" id="attachment-plus-btn" title="Add attachment">
-                 <span class="material-symbols-outlined">add</span>
-               </button>
-               
-               <div class="attachment-menu" id="attachment-menu">
-                  <div class="attachment-option" id="attach-image">
-                    <span class="material-symbols-outlined">image</span>
-                    <span class="opt-label">Images & Diagrams</span>
-                    <span class="opt-shortcut">IMG</span>
-                  </div>
-                  <div class="attachment-option" id="attach-doc">
-                    <span class="material-symbols-outlined">description</span>
-                    <span class="opt-label">Logs, JSON, Configs</span>
-                    <span class="opt-shortcut">TXT</span>
-                  </div>
-                  <div class="attachment-option" id="attach-pcap">
-                    <span class="material-symbols-outlined">settings_input_component</span>
-                    <span class="opt-label">Network Captures</span>
-                    <span class="opt-shortcut">PCAP</span>
-                  </div>
-               </div>
-            </div>
-
-            <textarea id="user-input" class="chat-input" placeholder="Describe threat or query database..." autocomplete="off" rows="1"></textarea>
-            <div class="model-select-compact">
-              <button class="model-trigger-compact" id="model-trigger-compact">
-                <span class="current-model-text">Gemini 2.5 Flash</span>
-                <span class="material-symbols-outlined" style="font-size: 1rem;">expand_less</span>
-              </button>
-              <div class="model-dropdown-compact" id="model-dropdown-compact">
-                 <div class="model-opt selected" data-value="gemini-2.5-flash">Gemini 2.5 Flash</div>
-                 <div class="model-opt" data-value="gemini-3.5-flash">Gemini 3.5 Flash</div>
-                 <div class="model-opt" data-value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite</div>
-                 <div class="model-opt" data-value="local">NetShield Local (Qwen)</div>
-              </div>
-            </div>
-            <button id="send-btn" class="send-btn"><span class="material-symbols-outlined">arrow_upward</span></button>
           </div>
           <div class="input-hint">
             <span><kbd class="kbd-hint">Enter</kbd> to send</span>
-            <span><kbd class="kbd-hint">Shift+Enter</kbd> for newline</span>
-            <span><kbd class="kbd-hint">Ctrl+K</kbd> to search</span>
-            <span><kbd class="kbd-hint">Ctrl+B</kbd> to toggle sidebar</span>
+            <span><kbd class="kbd-hint">/</kbd> commands &middot; <kbd class="kbd-hint">@</kbd> context</span>
+            <span><kbd class="kbd-hint">Ctrl+K</kbd> command palette</span>
+            <span><kbd class="kbd-hint">Ctrl+B</kbd> toggle sidebar</span>
           </div>
         </div>
       </div>
     </main>
   </div>
+
+  <div id="global-command-palette" class="cmd-palette-backdrop"></div>
+  <div id="ticket-modal-root" class="ticket-modal-backdrop"></div>
+  <aside id="inspector-panel" class="inspector-panel"></aside>
+  <div id="entity-popover" class="entity-popover" role="dialog" aria-label="Entity details"></div>
 
   <div class="modal-overlay" id="rename-modal">
     <div class="neo-modal">
@@ -4316,5 +4172,6 @@
 {% endblock %}
 
 {% block extra_scripts %}
-  <script src="/static/js/chatbot.js?v=20260411i"></script>
+  <script src="{{ url_for('static', filename='js/chat-core.js') }}"></script>
+  <script src="/static/js/chatbot.js?v=20261205a"></script>
 {% endblock %}
